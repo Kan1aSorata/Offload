@@ -1,0 +1,41 @@
+name: Bug Report / 问题反馈 / バグ報告
+description: Report a bug in Offload (English / 中文 / 日本語)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You can write in **English**, **中文**, or **日本語**.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 发生了什么？ / 発生した問題
+      description: Describe the issue and what you expected to happen. / 描述遇到的问题与预期行为。 / 問題の内容と期待していた動作を教えてください。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤 / 再現手順
+      placeholder: |
+        1. Insert camera card...
+        2. ...
+  - type: input
+    id: version
+    attributes:
+      label: Offload version / Offload 版本 / Offload のバージョン
+      placeholder: "e.g. 0.2.2"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version & chip / macOS 版本与芯片 / macOS のバージョンとチップ
+      placeholder: "e.g. macOS 15.3 (Apple M3)"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Camera / Card / SSD (optional) / 相机、存储卡与 SSD（可选） / カメラ・カード・SSD（任意）
+      placeholder: "e.g. Sony A7 IV, SanDisk SDXC exFAT, Samsung T7"

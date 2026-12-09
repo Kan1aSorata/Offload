@@ -1,0 +1,22 @@
+name: Feature Request / 功能建议 / 機能リクエスト
+description: Suggest an idea or improvement for Offload (English / 中文 / 日本語)
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You can write in **English**, **中文**, or **日本語**.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / 使用场景 / ユースケース
+      description: What workflow or problem would this help with? / 你希望解决什么使用场景或痛点？ / どのようなワークフローや課題を解決したいですか？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望方案 / 提案内容
+      description: Describe how you envision this working. / 描述你期望的交互或功能表现。 / どのような機能・動作を想定しているか教えてください。
+    validations:
+      required: true

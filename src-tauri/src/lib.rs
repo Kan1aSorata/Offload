@@ -15,6 +15,8 @@ pub struct AppState {
     pub service: Service,
     /// 弹窗因失焦隐藏的时刻：点击托盘图标时先失焦，避免立刻又弹出来
     pub popover_hidden_at: Mutex<Option<Instant>>,
+    /// 托盘所在的屏幕方位（macOS 固定顶部，Windows 默认底部并随点击坐标自适应）
+    pub popover_anchor: Mutex<tray::PopoverAnchor>,
 }
 
 pub const POPOVER: &str = "popover";
@@ -50,9 +52,13 @@ pub fn run() {
             let manifest_path = manifest::default_path();
             manifest::migrate_legacy(&manifest_path);
             let service = Service::start(cfg.clone(), manifest_path, notice_tx)?;
-            app.manage(AppState { service, popover_hidden_at: Mutex::new(None) });
+            app.manage(AppState {
+                service,
+                popover_hidden_at: Mutex::new(None),
+                popover_anchor: Mutex::new(tray::PopoverAnchor::default_for_os()),
+            });
 
-            tray::create(app.handle())?;
+            tray::create(app.handle(), cfg.locale())?;
             spawn_notice_forwarder(app.handle().clone(), notice_rx);
             spawn_progress_pump(app.handle().clone());
             wire_windows(app.handle());
@@ -65,6 +71,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::get_settings,
+            commands::get_system_locale,
             commands::set_settings,
             commands::target_status,
             commands::list_volumes,
@@ -107,13 +114,16 @@ fn spawn_notice_forwarder(app: tauri::AppHandle, rx: crossbeam_channel::Receiver
         .spawn(move || {
             for n in rx {
                 let cfg = app.state::<AppState>().service.config();
+                let locale = cfg.locale();
                 let enabled = match n {
                     Notice::Started { .. } => cfg.notify_start,
                     _ => cfg.notify_finish,
                 };
-                tracing::info!(title = %n.title(), body = %n.body(), enabled, "notice");
+                let title = n.title(locale);
+                let body = n.body(locale);
+                tracing::info!(%title, %body, enabled, "notice");
                 if enabled {
-                    if let Err(e) = app.notification().builder().title(n.title()).body(n.body()).show() {
+                    if let Err(e) = app.notification().builder().title(&title).body(&body).show() {
                         tracing::warn!(error = %e, "notification failed");
                     }
                 }
@@ -153,7 +163,8 @@ fn spawn_progress_pump(app: tauri::AppHandle) {
                         tray::set_title(&app, title.as_deref());
                         last_title = title;
                     }
-                    let status = tray::status_text(&snap);
+                    let locale = app.state::<AppState>().service.config().locale();
+                    let status = tray::status_text(&snap, locale);
                     if status != last_status {
                         tray::set_status(&app, &status);
                         last_status = status;
@@ -185,6 +196,10 @@ fn spawn_progress_pump(app: tauri::AppHandle) {
 
 fn wire_windows(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window(POPOVER) {
+        // Windows 透明无边框窗口开原生阴影会出现与 CSS 圆角不贴合的矩形边框
+        #[cfg(target_os = "windows")]
+        let _ = w.set_shadow(false);
+
         let handle = app.clone();
         w.on_window_event(move |e| {
             if let WindowEvent::Focused(false) = e {

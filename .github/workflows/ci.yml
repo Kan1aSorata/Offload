@@ -1,4 +1,4 @@
-# 每次推送到 main、每个 PR：跑测试和前端类型检查
+# 每次推送到 main、每个 PR：在 macOS 与 Windows 上跑测试和前端类型检查
 name: CI
 
 on:
@@ -12,7 +12,11 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 

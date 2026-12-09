@@ -1,12 +1,16 @@
 // 仅开发模式：在普通浏览器里预览界面（pnpm dev 后打开 http://localhost:1420/?state=copying#/popover）。
 // 模拟 Tauri 的 IPC，状态可选 idle | scanning | copying | checking | syncing | paused | done | nonew | nospace | verify | removed | waiting | notarget
-import type { Config, JobRow, Snapshot, TargetStatus, VolumeInfo } from "./api";
+import { isWindows, type Config, type JobRow, type Language, type Locale, type Snapshot, type TargetStatus, type VolumeInfo } from "./api";
+import { detectBrowserLocale, parseLocaleTag } from "./i18n";
 
 type Cb = (e: { event: string; id: number; payload: unknown }) => void;
 
 export function installMock() {
   const params = new URLSearchParams(location.search);
   const scenario = params.get("state") ?? "copying";
+  const langParam = params.get("lang");
+  const initialLang: Language = langParam === "auto" ? "auto" : (parseLocaleTag(langParam) ?? "auto");
+  const systemLocale: Locale = parseLocaleTag(langParam) ?? detectBrowserLocale();
   const callbacks = new Map<number, Cb>();
   const listeners = new Map<string, number[]>();
   let nextId = 1;
@@ -27,6 +31,7 @@ export function installMock() {
     notify_start: true,
     notify_finish: true,
     onboarded: true,
+    language: initialLang,
   };
 
   const base: Snapshot = {
@@ -84,9 +89,15 @@ export function installMock() {
     { mount_point: "/Volumes/Photos SSD", name: "Photos SSD", uuid: "8D1E0066", bsd: "disk4s1", total_bytes: 2e12, free_bytes: 1.4e12, is_card: false, is_root: false },
     { mount_point: "/Volumes/Samsung T7", name: "Samsung T7", uuid: "AA", bsd: "disk5s1", total_bytes: 1e12, free_bytes: 212e9, is_card: false, is_root: false },
   ];
+  const mockNoSpaceErr =
+    systemLocale === "ja"
+      ? "保存先ドライブの空き容量が不足しています（あと 12.4 GB 必要）"
+      : systemLocale === "en"
+        ? "Not enough space on destination (12.4 GB more needed)"
+        : "目标盘空间不足（还需 12.4 GB）";
   const jobs: JobRow[] = [
     { id: 3, volume_uuid: "x", card_name: "EOS_R5", started_at: now - 3600, finished_at: now - 3300, status: "done", copied: 312, skipped: 0, bytes: 71e9, error: null, dest_dir: null },
-    { id: 2, volume_uuid: "y", card_name: "A7IV", started_at: now - 90000, finished_at: now - 89000, status: "failed", copied: 140, skipped: 0, bytes: 31e9, error: "目标盘空间不足（还需 12.4 GB）", dest_dir: null },
+    { id: 2, volume_uuid: "y", card_name: "A7IV", started_at: now - 90000, finished_at: now - 89000, status: "failed", copied: 140, skipped: 0, bytes: 31e9, error: mockNoSpaceErr, dest_dir: null },
     { id: 1, volume_uuid: "x", card_name: "EOS_R5", started_at: now - 200000, finished_at: now - 199000, status: "no_new_files", copied: 0, skipped: 280, bytes: 0, error: null, dest_dir: null },
   ];
 
@@ -125,6 +136,7 @@ export function installMock() {
   const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     get_state: () => snap,
     get_settings: () => config,
+    get_system_locale: () => systemLocale,
     set_settings: (a) => {
       config = a.cfg as Config;
       emit("settings-changed", config);
@@ -139,7 +151,14 @@ export function installMock() {
     retry: () => emit("backup-progress", (snap = { ...base, state: "copying" })),
     dismiss: () => emit("backup-progress", (snap = { ...base, state: "idle", card_name: null })),
     recent_jobs: () => jobs,
-    app_info: () => ({ version: "0.1.0", manifest_path: "~/Library/Application Support/Offload/manifest.db", files_recorded: 1284 }),
+    app_info: () => ({
+      version: "0.2.2",
+      platform: isWindows ? "windows" : "macos",
+      manifest_path: isWindows
+        ? "C:\\Users\\demo\\AppData\\Local\\Offload\\manifest.db"
+        : "~/Library/Application Support/Offload/manifest.db",
+      files_recorded: 1284,
+    }),
     complete_onboarding: () => config,
     "plugin:event|listen": (a) => {
       const ev = a.event as string;

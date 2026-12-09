@@ -1,32 +1,33 @@
 # Offload
 
-插入相机存储卡，照片和视频自动备份到你的 SSD，校验通过后自动弹出卡。
+English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
-Insert a camera card — Offload backs it up to your SSD, verifies every file, and ejects the card.
+Insert a camera card — Offload backs up your photos and videos to your SSD, verifies every file, and ejects the card automatically.
 
-## 特点
+## Features
 
-- **全自动**：常驻菜单栏，插卡后全程不用点
-- **只拷新文件**：同一张卡再插一次，只备份上次之后新拍的
-- **逐个校验**：每个文件写完都从 SSD 读回来比对，全部通过才弹卡
-- **按日期归档**：自动整理成 `年/月/日` 文件夹，也可以加上相机型号或卡名（放在日期前或后），或自定义文件夹结构
-- **不动原卡**：只读存储卡，绝不修改或删除卡上的文件
+- **Hands-free**: Lives quietly in the menu bar — just insert a card, no clicks needed
+- **Incremental**: Re-insert the same card later and only new files are copied
+- **Verified every time**: Reads every file back from the SSD to confirm integrity before ejecting
+- **Organized by date**: Automatically sorts into `YYYY/MM/DD`, optionally with camera model or card name (before or after the date), or any custom folder template
+- **Read-only on your card**: Never modifies or deletes files on the original memory card
+- **Trilingual UI**: Built-in English, Simplified Chinese, and Japanese support (follows macOS language by default, or switch anytime in Settings)
 
-## 安装
+## Installation
 
-1. 下载最新版 **[Offload.dmg](https://github.com/Kan1aSorata/Offload/releases/latest/download/Offload.dmg)**（历史版本见 [Releases](https://github.com/Kan1aSorata/Offload/releases)）
-2. 打开后把 Offload 拖进「应用程序」
-3. 需要 macOS 12 或更高版本，支持 Apple Silicon 与 Intel 芯片
+1. Download the latest **[Offload.dmg](https://github.com/Kan1aSorata/Offload/releases/latest/download/Offload.dmg)** (see [Releases](https://github.com/Kan1aSorata/Offload/releases) for earlier versions)
+2. Open the disk image and drag **Offload** into **Applications**
+3. Requires macOS 12 or later (Universal binary for Apple Silicon & Intel)
 
-## 使用
+## Usage
 
-1. 首次打开时，选择用来存放备份的 SSD 和文件夹
-2. 插入相机存储卡，菜单栏图标会显示备份进度
-3. 完成后会收到通知，卡已自动弹出，可以直接拔下
+1. On first launch, choose the SSD and folder where backups should be stored
+2. Insert a camera memory card — the menu bar icon shows live backup progress
+3. When finished, you receive a notification and the card is ejected safely
 
-备份后的目录长这样：
+Your backup folder looks like this:
 
-```
+```text
 Cards/
 └── 2026/
     └── 10/
@@ -36,20 +37,20 @@ Cards/
             └── C0070.MP4
 ```
 
-## 常见问题
+## FAQ
 
-**插卡后「照片」App 也弹出来了？**
-打开「图像捕捉」，选中相机卡，把「连接此设备时打开」设为「无」。
+**Why does the Photos app also pop up when I insert a card?**  
+Open **Image Capture**, select your camera card, and set **Connecting this camera opens** to **No application**.
 
-**第一次插卡时系统询问是否允许访问「可移除宗卷」？**
-请点「允许」，Offload 需要读取存储卡。文件只在本机复制，不会上传。
+**Why does macOS ask for access to "Removable Volumes" on the first card?**  
+Click **Allow** — Offload needs this permission to read memory cards and write to your SSD. All files are copied locally and never uploaded.
 
-**备份中途拔卡或 SSD 断开会怎样？**
-已经校验完成的文件不受影响，没拷完的临时文件会被清理。重新插上后会从断点继续，不会重复拷贝。
+**What happens if the card or SSD is disconnected mid-backup?**  
+Already verified files remain intact, and any partial temporary files are cleaned up automatically. Reconnect to resume where you left off without re-copying finished files.
 
-**SSD 空间不够？**
-Offload 会在开始前检查空间，不够时不会动手，并提示还差多少。
+**What if the SSD does not have enough free space?**  
+Offload checks available space before copying. If there isn't enough room, it stops immediately without ejecting the card and tells you how much more space is needed.
 
-## 开发
+## Development
 
-构建、调试与实现细节见 [开发文档](docs/DEVELOPMENT.md)。
+See the [Development Guide](docs/DEVELOPMENT.md) for building, debugging, and architecture details.

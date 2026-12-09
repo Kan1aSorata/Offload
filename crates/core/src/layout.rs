@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
 
+use crate::i18n::Locale;
+
 /// 可用变量：(名称, 说明)。界面与报错共用这张表。
 pub const VARIABLES: &[(&str, &str)] = &[
     ("year", "年，如 2026"),
@@ -59,16 +61,35 @@ pub enum TemplateError {
     UnknownVariable(String),
 }
 
-impl fmt::Display for TemplateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl TemplateError {
+    pub fn message(&self, locale: Locale) -> String {
         match self {
-            Self::Unclosed => write!(f, "有一个「{{」没有闭合"),
-            Self::StrayClose => write!(f, "多了一个「}}」"),
+            Self::Unclosed => match locale {
+                Locale::Zh => "有一个「{」没有闭合".into(),
+                Locale::Ja => "閉じられていない「{」があります".into(),
+                Locale::En => "Unclosed \"{\"".into(),
+            },
+            Self::StrayClose => match locale {
+                Locale::Zh => "多了一个「}」".into(),
+                Locale::Ja => "対応する「{」のない「}」があります".into(),
+                Locale::En => "Unexpected \"}\"".into(),
+            },
             Self::UnknownVariable(v) => {
                 let names: Vec<String> = VARIABLES.iter().map(|(n, _)| format!("{{{n}}}")).collect();
-                write!(f, "不认识的变量 {{{v}}}，可用：{}", names.join(" "))
+                let list = names.join(" ");
+                match locale {
+                    Locale::Zh => format!("不认识的变量 {{{v}}}，可用：{list}"),
+                    Locale::Ja => format!("不明な変数 {{{v}}} です。使用可能：{list}"),
+                    Locale::En => format!("Unknown variable {{{v}}}. Available: {list}"),
+                }
             }
         }
+    }
+}
+
+impl fmt::Display for TemplateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message(Locale::Zh))
     }
 }
 
@@ -112,6 +133,10 @@ impl FolderTemplate {
 
     /// 拼出 `<root>/<各层>`。每层单独清洗，变量值里的 `/` 不会多分出一层。
     pub fn render(&self, root: &Path, v: &Vars) -> PathBuf {
+        self.render_localized(root, v, Locale::Zh)
+    }
+
+    pub fn render_localized(&self, root: &Path, v: &Vars, locale: Locale) -> PathBuf {
         let mut dir = root.to_path_buf();
         for level in &self.levels {
             let mut s = String::new();
@@ -126,7 +151,7 @@ impl FolderTemplate {
                     Piece::Var(Var::Card) => s.push_str(v.card),
                 }
             }
-            dir.push(sanitize(&s));
+            dir.push(sanitize_with(&s, locale.untitled_folder()));
         }
         dir
     }
@@ -164,11 +189,35 @@ fn parse_level(level: &str) -> Result<Vec<Piece>, TemplateError> {
     Ok(pieces)
 }
 
-/// 目录名清洗：去掉路径分隔符和控制字符，不允许以 `.` 开头（避免隐藏目录和 `..`）
-pub(crate) fn sanitize(s: &str) -> String {
-    let t: String = s.chars().map(|c| if matches!(c, '/' | ':' | '\\') || c.is_control() { '-' } else { c }).collect();
-    let t = t.trim().trim_start_matches('.').trim().to_string();
-    if t.is_empty() { "未命名".to_string() } else { t }
+/// Windows 保留设备名（不区分大小写，不能用作目录名或主文件名）
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// 目录名清洗：去掉跨平台路径分隔符、Windows 非法字符和控制字符，
+/// 不允许以 `.` 开头（隐藏目录 / `..`）或以 `.`/空格结尾（Windows 非法），并规避 Windows 保留名。
+pub(crate) fn sanitize_with(s: &str, fallback: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let t = t.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).trim().to_string();
+    if t.is_empty() {
+        return fallback.to_string();
+    }
+    let stem = t.split('.').next().unwrap_or(&t);
+    if WINDOWS_RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        format!("{t}_")
+    } else {
+        t
+    }
 }
 
 #[cfg(test)]
@@ -199,11 +248,32 @@ mod tests {
     }
 
     #[test]
+    fn sanitizes_windows_illegal_and_reserved_names() {
+        assert_eq!(sanitize_with("A*B?C<D>E|F\"G", "未命名"), "A-B-C-D-E-F-G");
+        assert_eq!(sanitize_with("EOS R5. ", "未命名"), "EOS R5");
+        assert_eq!(sanitize_with("CON", "未命名"), "CON_");
+        assert_eq!(sanitize_with("nul.txt", "未命名"), "nul.txt_");
+        assert_eq!(sanitize_with("com1", "未命名"), "com1_");
+        assert_eq!(sanitize_with("...", "未命名"), "未命名");
+    }
+
+    #[test]
     fn reports_errors() {
         assert_eq!(FolderTemplate::parse("{year"), Err(TemplateError::Unclosed));
         assert_eq!(FolderTemplate::parse("year}"), Err(TemplateError::StrayClose));
         assert_eq!(FolderTemplate::parse("{lens}"), Err(TemplateError::UnknownVariable("lens".into())));
         assert!(FolderTemplate::parse("{camera}/{year}").unwrap().uses_camera());
         assert!(!FolderTemplate::default().uses_camera());
+        assert_eq!(TemplateError::Unclosed.message(Locale::En), "Unclosed \"{\"");
+        assert_eq!(TemplateError::StrayClose.message(Locale::Ja), "対応する「{」のない「}」があります");
+        let v = Vars { date: NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(), camera: "", card: "" };
+        assert_eq!(
+            FolderTemplate::parse("{camera}/{card}").unwrap().render_localized(Path::new("/r"), &v, Locale::En),
+            Path::new("/r/Untitled/Untitled")
+        );
+        assert_eq!(
+            FolderTemplate::parse("{camera}/{card}").unwrap().render_localized(Path::new("/r"), &v, Locale::Ja),
+            Path::new("/r/名称未設定/名称未設定")
+        );
     }
 }

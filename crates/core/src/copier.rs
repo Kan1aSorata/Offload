@@ -3,14 +3,14 @@
 //! 读线程和写线程通过一个缓冲池组成流水线，总耗时约等于 max(读, 写)。
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use crossbeam_channel::bounded;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::platform::set_nocache;
+use crate::platform::{read_file_nocache, read_full, set_nocache};
 use crate::progress::{Cancelled, FileStage, Progress};
 
 /// 8 MB，对 SD 顺序读友好
@@ -157,44 +157,43 @@ pub fn copy_verified(src: &Path, dst: &Path, prog: &Progress, opts: CopyOptions)
     if let Ok(mtime) = src_meta.modified() {
         let _ = filetime::set_file_mtime(&part, filetime::FileTime::from_system_time(mtime));
     }
-    fs::rename(&part, dst).map_err(CopyError::Dest)?; // 原子重命名
+    rename_with_retry(&part, dst).map_err(CopyError::Dest)?; // 原子重命名
     guard.1 = true;
     Ok(src_hash)
 }
 
-/// 以 F_NOCACHE 读取整个文件并计算 xxh3-128
+/// 原子重命名；Windows 上杀毒软件实时扫描刚写完的临时文件可能短暂报权限/共享冲突，退避重试几次
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for wait in [50u64, 150, 400] {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    tracing::debug!(error = %e, "rename busy on Windows, retrying");
+                    thread::sleep(std::time::Duration::from_millis(wait));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fs::rename(from, to)
+}
+
+/// 以绕过页缓存的方式（macOS F_NOCACHE / Windows FILE_FLAG_NO_BUFFERING）读取整个文件并计算 xxh3-128
 pub fn hash_file_nocache(path: &Path, prog: Option<&Progress>) -> io::Result<u128> {
-    let mut f = File::open(path)?;
-    let _ = set_nocache(&f);
     let mut h = Xxh3::new();
-    let mut buf = vec![0u8; CHUNK];
-    loop {
+    read_file_nocache(path, CHUNK, |chunk| {
         if let Some(p) = prog {
             p.checkpoint().map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "已取消"))?;
         }
-        let n = read_full(&mut f, &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
+        h.update(chunk);
         if let Some(p) = prog {
-            p.add_stage(n);
+            p.add_stage(chunk.len());
         }
-    }
+        Ok(())
+    })?;
     Ok(h.digest128())
-}
-
-fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match r.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
 }
 
 /// 把 128 位哈希编码为 16 字节大端，用于写入 manifest

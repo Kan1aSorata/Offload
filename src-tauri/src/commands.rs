@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use offload_core::manifest::{self, JobRow};
 use offload_core::platform::{self, VolumeInfo};
-use offload_core::{Command, Config, Snapshot};
+use offload_core::{Command, Config, FailReason, Locale, Snapshot};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -29,9 +29,27 @@ pub fn get_settings(state: State<AppState>) -> Config {
     state.service.config()
 }
 
-/// 保存配置并应用副作用（开机启动），广播给所有窗口
+#[tauri::command]
+pub fn get_system_locale() -> Locale {
+    Locale::detect()
+}
+
+fn window_title(label: &str, locale: Locale) -> &'static str {
+    match (label, locale) {
+        (SETTINGS, Locale::Zh) => "设置",
+        (SETTINGS, Locale::Ja) => "設定",
+        (SETTINGS, Locale::En) => "Settings",
+        (ONBOARDING, Locale::Zh) => "欢迎使用 Offload",
+        (ONBOARDING, Locale::Ja) => "Offload へようこそ",
+        (ONBOARDING, Locale::En) => "Welcome to Offload",
+        _ => "Offload",
+    }
+}
+
+/// 保存配置并应用副作用（开机启动、语言刷新），广播给所有窗口
 fn apply_config(app: &AppHandle, state: &AppState, cfg: Config) -> CmdResult<Config> {
-    cfg.validate().map_err(err)?;
+    let locale = cfg.locale();
+    cfg.validate().map_err(|e| e.message(locale))?;
     let old = state.service.config();
     if old.launch_at_login != cfg.launch_at_login {
         let al = app.autolaunch();
@@ -42,6 +60,14 @@ fn apply_config(app: &AppHandle, state: &AppState, cfg: Config) -> CmdResult<Con
     }
     settings::save(app, &cfg).map_err(err)?;
     state.service.set_config(cfg.clone());
+    if old.locale() != locale {
+        tray::update_locale(app, locale, &state.service.snapshot());
+        for label in [SETTINGS, ONBOARDING] {
+            if let Some(w) = app.get_webview_window(label) {
+                let _ = w.set_title(window_title(label, locale));
+            }
+        }
+    }
     let _ = app.emit("settings-changed", &cfg);
     Ok(cfg)
 }
@@ -65,12 +91,13 @@ pub struct TargetStatus {
 pub async fn target_status(state: State<'_, AppState>) -> CmdResult<TargetStatus> {
     let cfg = state.service.config();
     tauri::async_runtime::spawn_blocking(move || {
+        let resolved = cfg.resolved_target_path();
         let info = cfg.target_volume();
         TargetStatus {
             configured: cfg.target_path.is_some(),
             connected: info.is_some(),
             name: cfg.target_name(),
-            path: cfg.target_path.clone(),
+            path: resolved,
             free_bytes: info.as_ref().map(|i| i.free_bytes),
             total_bytes: info.as_ref().map(|i| i.total_bytes),
         }
@@ -89,13 +116,21 @@ pub async fn list_volumes() -> CmdResult<Vec<VolumeInfo>> {
     .map_err(err)
 }
 
-/// 把目标设为某个目录，并记下所在卷的 UUID
+/// 把目标设为某个目录，并记下所在卷的 UUID 与卷内相对路径（Windows 盘符漂移时可按 UUID 恢复）
 async fn with_target(mut cfg: Config, path: PathBuf) -> CmdResult<Config> {
     let p = path.clone();
-    let uuid = tauri::async_runtime::spawn_blocking(move || platform::volume_info_nearest(&p).and_then(|v| v.uuid))
-        .await
-        .map_err(err)?;
+    let (uuid, rel) = tauri::async_runtime::spawn_blocking(move || {
+        let info = platform::volume_info_nearest(&p);
+        let uuid = info.as_ref().and_then(|v| v.uuid.clone());
+        let rel = info
+            .as_ref()
+            .and_then(|v| p.strip_prefix(&v.mount_point).ok().map(Path::to_path_buf));
+        (uuid, rel)
+    })
+    .await
+    .map_err(err)?;
     cfg.target_volume_uuid = uuid;
+    cfg.target_rel_path = rel;
     cfg.target_path = Some(path);
     Ok(cfg)
 }
@@ -103,11 +138,19 @@ async fn with_target(mut cfg: Config, path: PathBuf) -> CmdResult<Config> {
 #[tauri::command]
 pub async fn pick_target_folder(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<Config>> {
     let cfg = state.service.config();
-    let mut dialog = app.dialog().file().set_title("选择备份目标文件夹");
-    if let Some(p) = cfg.target_path.as_deref().filter(|p| p.exists()) {
+    let title = match cfg.locale() {
+        Locale::Zh => "选择备份目标文件夹",
+        Locale::Ja => "バックアップ先フォルダを選択",
+        Locale::En => "Choose Backup Destination",
+    };
+    let mut dialog = app.dialog().file().set_title(title);
+    if let Some(p) = cfg.resolved_target_path().filter(|p| p.exists()) {
         dialog = dialog.set_directory(p);
     } else {
-        dialog = dialog.set_directory("/Volumes");
+        #[cfg(target_os = "macos")]
+        {
+            dialog = dialog.set_directory("/Volumes");
+        }
     }
     let Some(picked) = dialog.blocking_pick_folder() else {
         return Ok(None);
@@ -145,18 +188,22 @@ pub fn dismiss(state: State<AppState>) {
     state.service.send(Command::Dismiss);
 }
 
-/// 在访达中显示本次备份的目录
+/// 在文件管理器（访达 / 资源管理器）中显示本次备份的目录
 #[tauri::command]
 pub fn reveal_dest(app: AppHandle, state: State<AppState>) -> CmdResult<()> {
     let snap = state.service.snapshot();
-    let dir = snap.dest_dir.or_else(|| state.service.config().target_path).ok_or("尚未设置备份目标")?;
+    let cfg = state.service.config();
+    let dir = snap
+        .dest_dir
+        .or_else(|| cfg.resolved_target_path())
+        .ok_or_else(|| FailReason::NoTarget.message(cfg.locale()))?;
     tray::hide_popover(&app);
     app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(err)
 }
 
 pub fn open_target_dir(app: &AppHandle) {
     let state = app.state::<AppState>();
-    match state.service.config().target_path {
+    match state.service.config().resolved_target_path() {
         Some(p) if p.exists() => {
             let _ = app.opener().open_path(p.to_string_lossy(), None::<&str>);
         }
@@ -182,6 +229,7 @@ fn open_or_create_window(app: &AppHandle, label: &str, page: Option<&str>) {
         }
         return;
     }
+    let locale = app.state::<AppState>().service.config().locale();
     let built = match label {
         SETTINGS => {
             let url = match page {
@@ -189,7 +237,7 @@ fn open_or_create_window(app: &AppHandle, label: &str, page: Option<&str>) {
                 None => "index.html#/settings".into(),
             };
             WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App(url.into()))
-                .title("设置 · Settings")
+                .title(window_title(SETTINGS, locale))
                 .inner_size(680.0, 520.0)
                 .min_inner_size(600.0, 440.0)
                 .resizable(true)
@@ -198,7 +246,7 @@ fn open_or_create_window(app: &AppHandle, label: &str, page: Option<&str>) {
                 .build()
         }
         ONBOARDING => WebviewWindowBuilder::new(app, ONBOARDING, WebviewUrl::App("index.html#/onboarding".into()))
-            .title("欢迎使用 Offload")
+            .title(window_title(ONBOARDING, locale))
             .inner_size(480.0, 470.0)
             .resizable(false)
             .minimizable(false)
@@ -231,18 +279,21 @@ pub fn show_onboarding(app: AppHandle) {
     show_window(&app, ONBOARDING);
 }
 
-/// 引导最后一步：保存并尝试访问目标（触发「可移除宗卷」权限弹窗），随后关闭引导窗口释放资源
+/// 引导最后一步：保存并尝试访问目标（macOS 上同时触发「可移除宗卷」权限弹窗），随后关闭引导窗口释放资源
 #[tauri::command]
 pub async fn complete_onboarding(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Config> {
     let mut cfg = state.service.config();
     cfg.onboarded = true;
-    let target = cfg.target_path.clone();
+    let target = cfg.resolved_target_path();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         if let Some(p) = &target {
             let _ = std::fs::create_dir_all(p);
             let _ = std::fs::read_dir(p);
         }
-        let _ = std::fs::read_dir("/Volumes").map(|rd| rd.flatten().for_each(|e| drop(std::fs::read_dir(e.path()))));
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::fs::read_dir("/Volumes").map(|rd| rd.flatten().for_each(|e| drop(std::fs::read_dir(e.path()))));
+        }
     })
     .await;
     let cfg = apply_config(&app, &state, cfg)?;
@@ -264,14 +315,36 @@ pub async fn recent_jobs(state: State<'_, AppState>, limit: Option<u32>) -> CmdR
     .map_err(err)
 }
 
-/// 弹窗高度跟随内容
+/// 弹窗高度跟随内容；Windows 底部任务栏模式下保持底边不动、向上生长
 #[tauri::command]
-pub fn fit_popover(window: WebviewWindow, height: f64) -> CmdResult<()> {
+pub fn fit_popover(app: AppHandle, window: WebviewWindow, height: f64) -> CmdResult<()> {
     if window.label() != POPOVER {
         return Ok(());
     }
     let h = height.clamp(160.0, 720.0);
-    window.set_size(LogicalSize::new(360.0, h)).map_err(err)
+    let anchor = tray::current_anchor(&app);
+    let prev = if anchor == tray::PopoverAnchor::Bottom && window.is_visible().unwrap_or(false) {
+        window.outer_position().ok().zip(window.outer_size().ok())
+    } else {
+        None
+    };
+    window.set_size(LogicalSize::new(360.0, h)).map_err(err)?;
+    if let Some((old_pos, old_size)) = prev {
+        if let Ok(new_size) = window.outer_size() {
+            let delta = new_size.height as i32 - old_size.height as i32;
+            if delta != 0 {
+                let min_y = window
+                    .current_monitor()
+                    .ok()
+                    .flatten()
+                    .map(|m| m.position().y)
+                    .unwrap_or(0);
+                let new_y = (old_pos.y - delta).max(min_y);
+                let _ = window.set_position(PhysicalPosition::new(old_pos.x, new_y));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -282,6 +355,7 @@ pub fn hide_popover(app: AppHandle) {
 #[derive(Serialize)]
 pub struct AppInfo {
     pub version: String,
+    pub platform: &'static str,
     pub manifest_path: PathBuf,
     pub files_recorded: u64,
 }
@@ -296,7 +370,7 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> CmdResult<A
     })
     .await
     .map_err(err)?;
-    Ok(AppInfo { version, manifest_path, files_recorded })
+    Ok(AppInfo { version, platform: std::env::consts::OS, manifest_path, files_recorded })
 }
 
 #[tauri::command]

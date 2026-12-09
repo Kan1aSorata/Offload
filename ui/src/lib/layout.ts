@@ -1,14 +1,14 @@
 // 归档模板：与 crates/core/src/layout.rs 的规则一致，用于设置页的即时预览与校验（保存时后端会再校验一次）
-import type { FolderLayout } from "./api";
+import type { FolderLayout, Locale } from "./api";
+import { messages } from "./i18n";
 
-export const VARIABLES: { name: string; label: string; hint: string }[] = [
-  { name: "year", label: "年", hint: "{year}，如 2026" },
-  { name: "month", label: "月", hint: "{month}，如 10" },
-  { name: "day", label: "日", hint: "{day}，如 20" },
-  { name: "date", label: "日期", hint: "{date}，如 2026-10-20" },
-  { name: "camera", label: "相机", hint: "{camera}，取自照片 EXIF 的相机型号" },
-  { name: "card", label: "卡名", hint: "{card}，存储卡的卷名" },
-];
+export const VARIABLE_NAMES = ["year", "month", "day", "date", "camera", "card"] as const;
+export type VariableName = (typeof VARIABLE_NAMES)[number];
+
+export function variablesFor(locale: Locale): { name: VariableName; label: string; hint: string }[] {
+  const m = messages(locale).layout.vars;
+  return VARIABLE_NAMES.map((name) => ({ name, label: m[name].label, hint: m[name].hint }));
+}
 
 export const PRESETS: Record<Exclude<FolderLayout, "custom">, string> = {
   date: "{year}/{month}/{day}",
@@ -27,17 +27,22 @@ const SAMPLE: Record<string, string> = {
   card: "EOS_DIGITAL",
 };
 
-function sanitize(s: string): string {
+function sanitize(s: string, fallback: string): string {
   const t = s
     .replace(/[/:\\\p{Cc}]/gu, "-")
     .trim()
     .replace(/^\.+/, "")
     .trim();
-  return t || "未命名";
+  return t || fallback;
 }
 
 /** 用示例值渲染模板，返回相对路径；模板无效时返回错误说明 */
-export function renderTemplate(template: string, file = "IMG_4821.CR3"): { path: string } | { error: string } {
+export function renderTemplate(
+  template: string,
+  locale: Locale = "zh",
+  file = "IMG_4821.CR3",
+): { path: string } | { error: string } {
+  const lm = messages(locale).layout;
   const levels: string[] = [];
   for (const level of template.split("/")) {
     let out = "";
@@ -46,22 +51,23 @@ export function renderTemplate(template: string, file = "IMG_4821.CR3"): { path:
       const c = level[i];
       if (c === "{") {
         const end = level.indexOf("}", i);
-        if (end < 0) return { error: "有一个「{」没有闭合" };
+        if (end < 0) return { error: lm.errUnclosed };
         const name = level.slice(i + 1, end).trim().toLowerCase();
         if (!(name in SAMPLE)) {
-          return { error: `不认识的变量 {${name}}，可用：${VARIABLES.map((v) => `{${v.name}}`).join(" ")}` };
+          const available = VARIABLE_NAMES.map((v) => `{${v}}`).join(" ");
+          return { error: lm.errUnknownVar(name, available) };
         }
         out += SAMPLE[name];
         blank = false;
         i = end;
       } else if (c === "}") {
-        return { error: "多了一个「}」" };
+        return { error: lm.errStrayClose };
       } else {
         out += c;
         if (c.trim()) blank = false;
       }
     }
-    if (!blank) levels.push(sanitize(out));
+    if (!blank) levels.push(sanitize(out, lm.untitled));
   }
   levels.push(file);
   return { path: levels.join("/") };

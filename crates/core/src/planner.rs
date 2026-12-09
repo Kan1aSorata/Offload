@@ -14,6 +14,7 @@ use chrono::{DateTime, Local, NaiveDate};
 use walkdir::WalkDir;
 
 use crate::copier::{part_path_with, LEGACY_PART_SUFFIX, PART_SUFFIX};
+use crate::i18n::Locale;
 use crate::layout::{FolderTemplate, Vars};
 use crate::manifest::Manifest;
 
@@ -138,6 +139,7 @@ pub struct PlanInput<'a> {
     pub manifest: &'a Manifest,
     /// 备份代理文件（LRF、LRV、Sony SUB 目录）
     pub include_proxies: bool,
+    pub locale: Locale,
 }
 
 /// 相对卡根目录的路径，用 `/` 分隔
@@ -343,11 +345,11 @@ pub fn plan_with(input: &PlanInput, exif: &mut impl FnMut(&Path) -> ExifInfo) ->
 
     for (group, date, source, model) in dated {
         let camera = if input.layout.uses_camera() {
-            model.clone().or_else(|| main_model.clone()).unwrap_or_else(|| "未知相机".into())
+            model.clone().or_else(|| main_model.clone()).unwrap_or_else(|| input.locale.unknown_camera().into())
         } else {
             String::new()
         };
-        let dir = input.layout.render(input.target_root, &Vars { date, camera: &camera, card: input.card_name });
+        let dir = input.layout.render_localized(input.target_root, &Vars { date, camera: &camera, card: input.card_name }, input.locale);
 
         plan.groups.push(GroupInfo { date, source, members: group.iter().map(|f| f.rel.clone()).collect() });
 
@@ -506,7 +508,7 @@ mod tests {
 
         let m = Manifest::open_in_memory().unwrap();
         let t = tempfile::tempdir().unwrap();
-        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false };
+        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false, locale: Locale::Zh };
         let p = plan_with(&input, &mut no_exif).unwrap();
         let dst = |rel: &str| p.tasks.iter().find(|t| t.rel_path == rel).unwrap().dst.strip_prefix(t.path()).unwrap().to_string_lossy().into_owned();
         // 附属文件跟随主文件的日期
@@ -521,7 +523,7 @@ mod tests {
         touch(d.path(), "DCIM/100CANON/IMG_0001.CR3", 10, noon(20));
         let m = Manifest::open_in_memory().unwrap();
         let t = tempfile::tempdir().unwrap();
-        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &preset(FolderLayout::Camera), manifest: &m, include_proxies: false };
+        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &preset(FolderLayout::Camera), manifest: &m, include_proxies: false, locale: Locale::Zh };
         let mut fake = |_: &Path| ExifInfo { date: NaiveDate::from_ymd_opt(2025, 1, 2), model: Some("Canon EOS R5".into()) };
         let p = plan_with(&input, &mut fake).unwrap();
         assert!(p.tasks[0].dst.ends_with("Canon EOS R5/2025/01/02/IMG_0001.CR3"));
@@ -537,7 +539,7 @@ mod tests {
         let m = Manifest::open_in_memory().unwrap();
         let t = tempfile::tempdir().unwrap();
         let layout = preset(FolderLayout::DateCamera);
-        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &layout, manifest: &m, include_proxies: false };
+        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &layout, manifest: &m, include_proxies: false, locale: Locale::Zh };
         let mut fake = |p: &Path| ExifInfo {
             date: NaiveDate::from_ymd_opt(2025, 1, 2),
             model: p.extension().is_some_and(|e| e == "CR3").then(|| "Canon EOS R5".into()),
@@ -567,7 +569,7 @@ mod tests {
         // 0002：另一台相机的同名文件，大小不同 → 加后缀
         touch(t.path(), "2026/10/20/DSC_0002.JPG", 99, noon(20));
         let m = Manifest::open_in_memory().unwrap();
-        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "N", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false };
+        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "N", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false, locale: Locale::Zh };
         let p = plan_with(&input, &mut no_exif).unwrap();
         assert_eq!(p.skipped.len(), 1);
         assert!(p.skipped[0].needs_record);
@@ -640,7 +642,7 @@ mod tests {
         write(t.path(), "2026/10/20/DSC00003.ARW", &mine, noon(21));
 
         let m = Manifest::open_in_memory().unwrap();
-        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "A7", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false };
+        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "A7", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false, locale: Locale::Zh };
         let p = plan_with(&input, &mut no_exif).unwrap();
         let names: Vec<_> = p.tasks.iter().map(|t| t.dst.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["DSC00001_1.ARW", "DSC00002_1.ARW"]);
@@ -654,7 +656,7 @@ mod tests {
         touch(d.path(), "DCIM/100CANON/IMG_0001.CR3", 10, noon(20));
         let t = tempfile::tempdir().unwrap();
         let m = Manifest::open_in_memory().unwrap();
-        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false };
+        let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false, locale: Locale::Zh };
         let p = plan_with(&input, &mut no_exif).unwrap();
         let task = &p.tasks[0];
         // 模拟已拷贝：目标被改名到别处也能通过 manifest 跳过

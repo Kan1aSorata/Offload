@@ -30,7 +30,7 @@ pub enum MountKind {
 }
 
 pub fn classify(uuid: Option<&str>, path: &Path, cfg: &Config) -> MountKind {
-    if path == Path::new("/") {
+    if crate::platform::is_system_root(path) {
         return MountKind::Ignore;
     }
     if let (Some(u), Some(t)) = (uuid, cfg.target_volume_uuid.as_deref()) {
@@ -72,7 +72,7 @@ pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Comm
         match ev {
             VolumeEvent::Mounted { bsd, uuid, path, name, size } => {
                 let kind = classify(uuid.as_deref(), &path, &cfg.read().unwrap_or_else(|e| e.into_inner()));
-                if path.starts_with("/Volumes") {
+                if crate::platform::is_external_mount(&path) {
                     tracing::info!(%bsd, ?uuid, path = %path.display(), ?kind, "volume mounted");
                     progress.notify_volumes_changed();
                 } else {
@@ -89,6 +89,7 @@ pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Comm
                         }
                         let cmd = cmd.clone();
                         let pending = pending.clone();
+                        let locale = cfg.read().unwrap_or_else(|e| e.into_inner()).locale();
                         std::thread::spawn(move || {
                             std::thread::sleep(SETTLE);
                             pending.lock().unwrap().remove(&bsd);
@@ -96,7 +97,7 @@ pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Comm
                                 return;
                             }
                             let card_id = card_identity(uuid.as_deref(), &path, &name, size);
-                            let name = display_name(&name, &path);
+                            let name = display_name(&name, &path, locale);
                             let _ = cmd.send(Command::Enqueue(Job { card_id, bsd, mount: path, name, capacity: size }));
                         });
                     }
@@ -110,11 +111,11 @@ pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Comm
     }
 }
 
-fn display_name(name: &str, path: &Path) -> String {
+fn display_name(name: &str, path: &Path, locale: crate::i18n::Locale) -> String {
     if !name.is_empty() {
         return name.to_string();
     }
-    path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "未命名卡".into())
+    path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| locale.default_card_name().into())
 }
 
 /// CLI 与测试用：手动把一个已挂载的卡路径变成 Job
@@ -126,7 +127,12 @@ pub fn job_for_path(path: PathBuf) -> Option<Job> {
     let uuid = info.as_ref().and_then(|i| i.uuid.clone());
     let size = info.as_ref().map(|i| i.total_bytes).unwrap_or(0);
     let bsd = info.as_ref().and_then(|i| i.bsd.clone()).unwrap_or_default();
-    let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = info
+        .as_ref()
+        .map(|i| i.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| path.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default();
     Some(Job { card_id: card_identity(uuid.as_deref(), &path, &name, size), bsd, mount: path, name, capacity: size })
 }
 

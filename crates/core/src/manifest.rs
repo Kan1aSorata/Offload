@@ -58,28 +58,54 @@ pub struct JobRow {
     pub dest_dir: Option<String>,
 }
 
+#[cfg(not(target_os = "windows"))]
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn default_path() -> PathBuf {
-    home().join("Library/Application Support/Offload/manifest.db")
+    #[cfg(target_os = "macos")]
+    {
+        home().join("Library/Application Support/Offload/manifest.db")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("Offload").join("manifest.db");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile).join("AppData").join("Local").join("Offload").join("manifest.db");
+        }
+        PathBuf::from("manifest.db")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return PathBuf::from(xdg).join("Offload").join("manifest.db");
+        }
+        home().join(".local/share/Offload/manifest.db")
+    }
 }
 
-/// 改名前（PhotoSync）的数据目录
+/// 改名前（PhotoSync）的数据目录（仅 macOS 发布过旧名版本）
+#[cfg(target_os = "macos")]
 const LEGACY_DIR: &str = "Library/Application Support/PhotoSync";
 
 /// 改名后首次启动：把旧目录里的增量记录搬到 `path`，否则下次插卡会把已备份的文件重拷一遍。
 /// 打开数据库之前调用。
 pub fn migrate_legacy(path: &Path) {
+    #[cfg(target_os = "macos")]
     match migrate_from(&home().join(LEGACY_DIR), path) {
         Ok(true) => tracing::info!(to = %path.display(), "已迁移 PhotoSync 的增量记录"),
         Ok(false) => {}
         Err(e) => tracing::warn!(error = %e, "迁移 PhotoSync 增量记录失败"),
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
 }
 
 /// 一条文件记录和任务记录都没有：可以放心被旧库覆盖
+#[cfg(any(target_os = "macos", test))]
 fn is_empty(path: &Path) -> bool {
     Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .and_then(|c| c.query_row("SELECT (SELECT count(*) FROM files) + (SELECT count(*) FROM jobs)", [], |r| r.get::<_, i64>(0)))
@@ -87,6 +113,7 @@ fn is_empty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn migrate_from(legacy_dir: &Path, path: &Path) -> std::io::Result<bool> {
     let old = legacy_dir.join("manifest.db");
     if !old.exists() || (path.exists() && !is_empty(path)) {

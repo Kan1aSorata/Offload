@@ -3,7 +3,7 @@ name = "offload"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "插入相机卡，自动备份到 SSD"
+description = "Insert a camera card — automatically back up to your SSD"
 
 [lib]
 name = "offload_app"

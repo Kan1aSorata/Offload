@@ -8,6 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::i18n::Locale;
+
 /// 任务状态机：Detected → Scanning → Copying → Verifying → Ejecting → Done；
 /// 任一步出错进入 Failed；目标盘未连接时进入 WaitingForTarget。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
@@ -58,20 +60,59 @@ pub enum FailReason {
 }
 
 impl FailReason {
-    pub fn message(&self) -> String {
+    pub fn message(&self, locale: Locale) -> String {
         match self {
-            Self::NoTarget => "尚未设置备份目标".into(),
-            Self::NoSpace { need_bytes, .. } => format!("目标盘空间不足（还需 {}）", fmt_bytes(*need_bytes)),
-            Self::CardRemoved => "存储卡已被拔出".into(),
-            Self::TargetLost => "目标盘已断开".into(),
-            Self::VerifyFailed { count, first } => {
-                if *count == 1 {
-                    format!("{first} 校验未通过")
-                } else {
-                    format!("{first} 等 {count} 个文件校验未通过")
+            Self::NoTarget => match locale {
+                Locale::Zh => "尚未设置备份目标".into(),
+                Locale::Ja => "バックアップ先が設定されていません".into(),
+                Locale::En => "No backup destination set".into(),
+            },
+            Self::NoSpace { need_bytes, .. } => {
+                let need = fmt_bytes(*need_bytes);
+                match locale {
+                    Locale::Zh => format!("目标盘空间不足（还需 {need}）"),
+                    Locale::Ja => format!("保存先ドライブの空き容量が不足しています（あと {need} 必要）"),
+                    Locale::En => format!("Not enough space on destination ({need} more needed)"),
                 }
             }
-            Self::Io { message } => format!("读写出错：{message}"),
+            Self::CardRemoved => match locale {
+                Locale::Zh => "存储卡已被拔出".into(),
+                Locale::Ja => "メモリーカードが取り外されました".into(),
+                Locale::En => "Memory card was removed".into(),
+            },
+            Self::TargetLost => match locale {
+                Locale::Zh => "目标盘已断开".into(),
+                Locale::Ja => "保存先ドライブの接続が切れました".into(),
+                Locale::En => "Destination drive disconnected".into(),
+            },
+            Self::VerifyFailed { count, first } => match locale {
+                Locale::Zh => {
+                    if *count == 1 {
+                        format!("{first} 校验未通过")
+                    } else {
+                        format!("{first} 等 {count} 个文件校验未通过")
+                    }
+                }
+                Locale::Ja => {
+                    if *count == 1 {
+                        format!("{first} の検証に失敗しました")
+                    } else {
+                        format!("{first} など {count} 件のファイルの検証に失敗しました")
+                    }
+                }
+                Locale::En => {
+                    if *count == 1 {
+                        format!("{first} failed verification")
+                    } else {
+                        format!("{count} files failed verification (including {first})")
+                    }
+                }
+            },
+            Self::Io { message } => match locale {
+                Locale::Zh => format!("读写出错：{message}"),
+                Locale::Ja => format!("読み書きエラー：{message}"),
+                Locale::En => format!("Read/write error: {message}"),
+            },
         }
     }
 }
@@ -291,9 +332,9 @@ impl Progress {
         });
     }
 
-    pub fn fail(&self, reason: FailReason) {
+    pub fn fail(&self, reason: FailReason, locale: Locale) {
         self.mutate(|i| {
-            i.snap.last_error = Some(reason.message());
+            i.snap.last_error = Some(reason.message(locale));
             i.snap.fail = Some(reason);
         });
         self.set_state(JobState::Failed);

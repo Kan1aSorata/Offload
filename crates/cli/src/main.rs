@@ -12,7 +12,7 @@ use offload_core::job::{Command, NoopEjector, Runner};
 use offload_core::manifest::{self, Manifest};
 use offload_core::planner::{self, DateSource, PlanInput};
 use offload_core::platform::{self, Ejector, PlatformEjector, PlatformWatcher, VolumeEvent, VolumeWatcher};
-use offload_core::{fmt_bytes, Config, FolderLayout, FolderTemplate, JobState, Progress};
+use offload_core::{fmt_bytes, Config, FolderLayout, FolderTemplate, JobState, Locale, Progress};
 
 #[derive(Parser)]
 #[command(name = "offload-cli", version, about = "Offload 调试工具")]
@@ -190,6 +190,7 @@ fn plan(card: PathBuf, target: PathBuf, template: String, manifest: Option<PathB
         layout: &layout,
         manifest: &m,
         include_proxies: proxies,
+        locale: Locale::detect(),
     })?;
     let elapsed = t0.elapsed();
 
@@ -290,16 +291,17 @@ fn backup(card: PathBuf, target: PathBuf, (layout, template): (FolderLayout, Str
         ctrlc_cancel(move || progress.cancel());
     }
 
+    let locale = Locale::detect();
     let mut seen_active = false;
     loop {
         for n in nrx.try_iter() {
-            eprintln!("\n【{}】{}", n.title(), n.body());
+            eprintln!("\n[{}] {}", n.title(locale), n.body(locale));
         }
         let s = progress.snapshot();
         if s.state.is_active() {
             seen_active = true;
             eprint!(
-                "\r{:?}  {}/{} 个文件  {} / {}  {}/s   ",
+                "\r{:?}  {}/{} files  {} / {}  {}/s   ",
                 s.state,
                 s.files_done,
                 s.files_total,
@@ -309,7 +311,7 @@ fn backup(card: PathBuf, target: PathBuf, (layout, template): (FolderLayout, Str
             );
         } else if seen_active || matches!(s.state, JobState::Done | JobState::Failed | JobState::WaitingForTarget) {
             for n in nrx.try_iter() {
-                eprintln!("\n【{}】{}", n.title(), n.body());
+                eprintln!("\n[{}] {}", n.title(locale), n.body(locale));
             }
             eprintln!();
             println!("状态：{:?}", s.state);
@@ -326,23 +328,42 @@ fn backup(card: PathBuf, target: PathBuf, (layout, template): (FolderLayout, Str
     Ok(())
 }
 
-/// 极简 SIGINT 处理：第一次取消任务，不依赖额外 crate
+/// 极简 Ctrl-C / SIGINT 处理：第一次取消任务，不依赖额外 crate
 fn ctrlc_cancel(f: impl Fn() + Send + 'static) {
     use std::sync::OnceLock;
     static HANDLER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
     let f = std::sync::Mutex::new(f);
     let _ = HANDLER.set(Box::new(move || (f.lock().unwrap())()));
-    extern "C" fn on_sigint(_: libc_int) {
-        if let Some(h) = HANDLER.get() {
-            h();
+
+    #[cfg(unix)]
+    {
+        extern "C" fn on_sigint(_: i32) {
+            if let Some(h) = HANDLER.get() {
+                h();
+            }
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        unsafe {
+            signal(2, on_sigint);
         }
     }
-    #[allow(non_camel_case_types)]
-    type libc_int = i32;
-    extern "C" {
-        fn signal(sig: libc_int, handler: extern "C" fn(libc_int)) -> usize;
-    }
-    unsafe {
-        signal(2, on_sigint);
+
+    #[cfg(windows)]
+    {
+        unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
+            if let Some(h) = HANDLER.get() {
+                h();
+            }
+            1
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        }
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
     }
 }

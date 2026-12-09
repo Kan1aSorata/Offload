@@ -56,10 +56,13 @@ export interface Snapshot {
 
 export type FolderLayout = "date" | "camera" | "card" | "date_camera" | "date_card" | "custom";
 export type PopoverDensity = "compact" | "standard" | "detailed";
+export type Locale = "zh" | "ja" | "en";
+export type Language = "auto" | Locale;
 
 export interface Config {
   target_path: string | null;
   target_volume_uuid: string | null;
+  target_rel_path?: string | null;
   auto_eject: boolean;
   verify: boolean;
   paranoid_verify: boolean;
@@ -72,6 +75,7 @@ export interface Config {
   notify_start: boolean;
   notify_finish: boolean;
   onboarded: boolean;
+  language: Language;
 }
 
 export interface TargetStatus {
@@ -110,13 +114,24 @@ export interface JobRow {
 
 export interface AppInfo {
   version: string;
+  platform: string;
   manifest_path: string;
   files_recorded: number;
 }
 
+/** 当前是否运行在 Windows（开发浏览器预览支持 ?platform=windows 覆盖） */
+export const isWindows: boolean = (() => {
+  if (typeof window === "undefined") return false;
+  const override = new URLSearchParams(window.location.search).get("platform");
+  if (override === "windows") return true;
+  if (override === "macos") return false;
+  return /Windows/i.test(navigator.userAgent);
+})();
+
 export const api = {
   getState: () => invoke<Snapshot>("get_state"),
   getSettings: () => invoke<Config>("get_settings"),
+  getSystemLocale: () => invoke<Locale>("get_system_locale"),
   setSettings: (cfg: Config) => invoke<Config>("set_settings", { cfg }),
   targetStatus: () => invoke<TargetStatus>("target_status"),
   listVolumes: () => invoke<VolumeInfo[]>("list_volumes"),
@@ -165,32 +180,84 @@ export function fmtSpeed(bps: number): { value: string; unit: string } {
   return { value: bps.toString(), unit: "B/s" };
 }
 
-/** 5 分 02 秒 */
-export function fmtDuration(secs: number): string {
+/** 按语言格式化时长：5 分 02 秒 / 5分02秒 / 5m 02s */
+export function fmtDuration(secs: number, locale: Locale = "zh"): string {
   const s = Math.max(0, Math.round(secs));
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
+  const r2 = String(r).padStart(2, "0");
+  if (locale === "ja") {
+    if (h > 0) return `${h}時間${m}分`;
+    if (m > 0) return `${m}分${r2}秒`;
+    return `${r}秒`;
+  }
+  if (locale === "en") {
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${r2}s`;
+    return `${r}s`;
+  }
   if (h > 0) return `${h} 小时 ${m} 分`;
-  if (m > 0) return `${m} 分 ${String(r).padStart(2, "0")} 秒`;
+  if (m > 0) return `${m} 分 ${r2} 秒`;
   return `${r} 秒`;
 }
 
-/** 今天 14:32 / 昨天 09:10 / 10月18日 14:32 */
-export function fmtWhen(unix: number | null | undefined): string {
+const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** 按语言格式化时间：今天 14:32 / 今日 14:32 / Today 14:32 */
+export function fmtWhen(unix: number | null | undefined, locale: Locale = "zh"): string {
   if (!unix) return "—";
   const d = new Date(unix * 1000);
   const now = new Date();
   const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const diff = Math.round((day(now) - day(d)) / 86400000);
+  if (locale === "ja") {
+    if (diff === 0) return `今日 ${hm}`;
+    if (diff === 1) return `昨日 ${hm}`;
+    if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+  }
+  if (locale === "en") {
+    if (diff === 0) return `Today ${hm}`;
+    if (diff === 1) return `Yesterday ${hm}`;
+    const mon = EN_MONTHS[d.getMonth()];
+    if (d.getFullYear() === now.getFullYear()) return `${mon} ${d.getDate()}, ${hm}`;
+    return `${mon} ${d.getDate()}, ${d.getFullYear()}`;
+  }
   if (diff === 0) return `今天 ${hm}`;
   if (diff === 1) return `昨天 ${hm}`;
   if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
   return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
-/** /Volumes/Photos SSD/Cards/2026/10/20 → Photos SSD/Cards/2026/10/20 */
+/** 去掉路径末尾多余的分隔符（兼容 E:\ 和 /Volumes/SSD/） */
+function normPath(p: string): string {
+  return p.replace(/[\\/]+/g, "/").replace(/\/+$/, "");
+}
+
+/** 规范化判断 `path` 是否位于 `mount` 之下（兼容 Windows 盘符与大小写） */
+export function isUnderMount(path: string | null | undefined, mount: string): boolean {
+  if (!path) return false;
+  const p = normPath(path);
+  const m = normPath(mount);
+  if (isWindows) {
+    const pl = p.toLowerCase();
+    const ml = m.toLowerCase();
+    return pl === ml || pl.startsWith(ml + "/");
+  }
+  return p === m || p.startsWith(m + "/");
+}
+
+/** 判断 `path` 是否等于 `<mount>/<sub>`（兼容 Windows `E:\Cards` 与 macOS `/Volumes/SSD/Cards`） */
+export function isMountSubpath(path: string | null | undefined, mount: string, sub: string): boolean {
+  if (!path) return false;
+  const expected = `${normPath(mount)}/${sub}`;
+  const actual = normPath(path);
+  return isWindows ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
+}
+
+/** /Volumes/Photos SSD/Cards/2026/10/20 → Photos SSD/Cards/2026/10/20；Windows 路径原样展示 */
 export function shortPath(p: string | null | undefined): string {
   if (!p) return "—";
   return p.replace(/^\/Volumes\//, "");

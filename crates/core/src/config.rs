@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{Language, Locale};
 use crate::layout::{FolderTemplate, TemplateError, DEFAULT_TEMPLATE};
 
 /// 目标目录下的归档方式。默认 `<根>/YYYY/MM/DD/<原文件名>`。
@@ -55,6 +56,8 @@ pub struct Config {
     pub target_path: Option<PathBuf>,
     /// 选择目录时解析出的所在卷 UUID，用于判断目标盘是否已连接
     pub target_volume_uuid: Option<String>,
+    /// 目标目录相对于所在卷根的路径（如 `Cards`），用于盘符漂移后按卷 UUID 自动定位
+    pub target_rel_path: Option<PathBuf>,
     /// 全部校验通过后弹出卡
     pub auto_eject: bool,
     /// 写入后从目标盘回读校验
@@ -74,6 +77,8 @@ pub struct Config {
     pub notify_finish: bool,
     /// 是否已完成首次引导
     pub onboarded: bool,
+    /// 界面与通知语言（默认跟随系统）
+    pub language: Language,
 }
 
 impl Default for Config {
@@ -81,6 +86,7 @@ impl Default for Config {
         Self {
             target_path: None,
             target_volume_uuid: None,
+            target_rel_path: None,
             auto_eject: true,
             verify: true,
             paranoid_verify: false,
@@ -92,11 +98,16 @@ impl Default for Config {
             notify_start: true,
             notify_finish: true,
             onboarded: false,
+            language: Language::Auto,
         }
     }
 }
 
 impl Config {
+    /// 当前生效语言
+    pub fn locale(&self) -> Locale {
+        self.language.resolve()
+    }
     /// 当前生效的归档模板文本
     pub fn folder_template_text(&self) -> &str {
         self.folder_layout.preset().unwrap_or(&self.folder_template)
@@ -115,14 +126,42 @@ impl Config {
         })
     }
 
+    /// 解析当前生效的备份目标目录：
+    /// 若已记录目标卷 UUID 且原路径所在卷不匹配（例如 Windows 盘符从 E:\ 漂移到 F:\），
+    /// 则按 UUID 反查当前挂载点并拼回卷内相对路径。
+    pub fn resolved_target_path(&self) -> Option<PathBuf> {
+        let p = self.target_path.as_ref()?;
+        let Some(uuid) = self.target_volume_uuid.as_deref() else {
+            return Some(p.clone());
+        };
+        if let Some(v) = crate::platform::volume_info_nearest(p) {
+            if v.uuid.as_deref() == Some(uuid) {
+                return Some(p.clone());
+            }
+        }
+        if let Some(mount) = crate::platform::mount_point_for_uuid(uuid) {
+            let rel = self.target_rel_path.clone().or_else(|| infer_rel_path(p));
+            return Some(match rel {
+                Some(r) if !r.as_os_str().is_empty() => mount.join(r),
+                _ => mount,
+            });
+        }
+        Some(p.clone())
+    }
+
     /// 若目标盘已连接，返回其所在卷信息（只做一次卷查询）。
     pub fn target_volume(&self) -> Option<crate::platform::VolumeInfo> {
-        let p = self.target_path.as_ref()?;
-        let v = crate::platform::volume_info_nearest(p)?;
+        let p = self.resolved_target_path()?;
+        let v = crate::platform::volume_info_nearest(&p)?;
         let matched = match &self.target_volume_uuid {
             Some(uuid) => v.uuid.as_deref() == Some(uuid.as_str()),
-            // 没记录 UUID：路径存在即可；不存在时要求其所在卷不是系统盘（外置盘未挂载时 /Volumes/X 会落到 /）
-            None => p.exists() || !v.is_root,
+            // 没记录 UUID：路径存在即可；不存在时要求最近已存在祖先不是系统盘根（/ 或 C:\）也不是 /Volumes
+            None => {
+                p.exists()
+                    || p.ancestors()
+                        .find(|a| a.exists())
+                        .is_some_and(|anc| !crate::platform::is_system_root(anc) && anc != std::path::Path::new("/Volumes"))
+            }
         };
         matched.then_some(v)
     }
@@ -134,9 +173,14 @@ impl Config {
 
     /// 目标所在卷的显示名，如 "Photos SSD"
     pub fn target_name(&self) -> Option<String> {
+        if let Some(v) = self.target_volume() {
+            if crate::platform::is_external_mount(&v.mount_point) && !v.name.is_empty() {
+                return Some(v.name);
+            }
+        }
         let p = self.target_path.as_ref()?;
         let mut parts = p.components();
-        // /Volumes/<名称>/...
+        // macOS: /Volumes/<名称>/...
         if p.starts_with("/Volumes") {
             parts.next();
             parts.next();
@@ -144,8 +188,33 @@ impl Config {
                 return Some(c.as_os_str().to_string_lossy().into_owned());
             }
         }
-        p.file_name().map(|s| s.to_string_lossy().into_owned())
+        p.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .or_else(|| {
+                let s = p.to_string_lossy();
+                let trimmed = s.trim_end_matches(['\\', '/']);
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
     }
+}
+
+/// 当旧配置没有 `target_rel_path` 时，从原路径推断卷内相对路径（支持 `/Volumes/<vol>/...` 与 `X:\...`）
+fn infer_rel_path(path: &std::path::Path) -> Option<PathBuf> {
+    if path.starts_with("/Volumes") {
+        let mut comps = path.components();
+        comps.next();
+        comps.next();
+        comps.next();
+        let rel: PathBuf = comps.collect();
+        return Some(rel);
+    }
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let rest = s[2..].trim_start_matches(['\\', '/']);
+        return Some(PathBuf::from(rest));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -179,5 +248,15 @@ mod tests {
         assert_eq!(c.folder_template(), FolderTemplate::default());
         let old: Config = serde_json::from_str(r#"{"folder_layout":"date_camera"}"#).unwrap();
         assert_eq!(old.folder_template_text(), "{year}/{month}/{day}/{camera}");
+        assert_eq!(old.language, Language::Auto);
+        let ja: Config = serde_json::from_str(r#"{"language":"ja"}"#).unwrap();
+        assert_eq!(ja.locale(), Locale::Ja);
+    }
+
+    #[test]
+    fn infers_relative_paths_for_macos_and_windows() {
+        assert_eq!(infer_rel_path(std::path::Path::new("/Volumes/Photos SSD/Cards")), Some(PathBuf::from("Cards")));
+        assert_eq!(infer_rel_path(std::path::Path::new("E:\\Cards\\2026")), Some(PathBuf::from("Cards\\2026")));
+        assert_eq!(infer_rel_path(std::path::Path::new("E:\\")), Some(PathBuf::from("")));
     }
 }

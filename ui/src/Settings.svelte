@@ -12,33 +12,45 @@
     type FolderLayout,
     type PopoverDensity,
     type Snapshot,
+    type Language,
+    type Locale,
   } from "./lib/api";
+  import { applyHtmlLang, detectBrowserLocale, languageOptions, messages, resolveLocale } from "./lib/i18n";
   import Switch from "./lib/Switch.svelte";
   import Segmented from "./lib/Segmented.svelte";
   import Icon from "./lib/Icon.svelte";
-  import { VARIABLES, PRESETS, renderTemplate, templateOf } from "./lib/layout";
+  import { PRESETS, renderTemplate, templateOf, variablesFor } from "./lib/layout";
 
   type Page = "general" | "backup" | "notifications" | "about";
-  const pages: { id: Page; label: string }[] = [
-    { id: "general", label: "通用" },
-    { id: "backup", label: "备份" },
-    { id: "notifications", label: "通知" },
-    { id: "about", label: "关于" },
-  ];
+  const pageIds: Page[] = ["general", "backup", "notifications", "about"];
 
   const hashQuery = location.hash.split("?")[1] ?? "";
   const initialPage = new URLSearchParams(hashQuery).get("page");
   let page = $state<Page>(
-    initialPage && pages.some((p) => p.id === initialPage) ? (initialPage as Page) : "backup",
+    initialPage && pageIds.includes(initialPage as Page) ? (initialPage as Page) : "backup",
   );
   let cfg = $state<Config | null>(null);
+  let systemLocale = $state<Locale>(detectBrowserLocale());
   let target = $state<TargetStatus | null>(null);
   let jobs = $state<JobRow[]>([]);
   let info = $state<AppInfo | null>(null);
   let error = $state("");
 
+  let locale = $derived(resolveLocale(cfg?.language, systemLocale));
+  let m = $derived(messages(locale));
+  let pages = $derived(pageIds.map((id) => ({ id, label: m.settings.pages[id] })));
+  let langOpts = $derived(languageOptions(locale));
+  let variables = $derived(variablesFor(locale));
+
+  $effect(() => {
+    applyHtmlLang(locale);
+  });
+
   async function refresh() {
-    [cfg, target] = await Promise.all([api.getSettings(), api.targetStatus()]);
+    const [c, t, sys] = await Promise.all([api.getSettings(), api.targetStatus(), api.getSystemLocale()]);
+    cfg = c;
+    target = t;
+    if (sys) systemLocale = sys;
     if (page === "about") loadAbout();
   }
 
@@ -103,26 +115,19 @@
     }
   }
 
-  const layoutOptions: { value: FolderLayout; label: string }[] = [
-    { value: "date", label: "年 / 月 / 日" },
-    { value: "camera", label: "相机 / 年 / 月 / 日" },
-    { value: "card", label: "卡名 / 年 / 月 / 日" },
-    { value: "date_camera", label: "年 / 月 / 日 / 相机" },
-    { value: "date_card", label: "年 / 月 / 日 / 卡名" },
-    { value: "custom", label: "自定义…" },
-  ];
-  const densityOptions: { value: PopoverDensity; label: string }[] = [
-    { value: "compact", label: "精简" },
-    { value: "standard", label: "标准" },
-    { value: "detailed", label: "详细" },
-  ];
+  const layoutKeys: FolderLayout[] = ["date", "camera", "card", "date_camera", "date_card", "custom"];
+  const densityKeys: PopoverDensity[] = ["compact", "standard", "detailed"];
+  let layoutOptions = $derived(layoutKeys.map((value) => ({ value, label: m.settings.layouts[value] })));
+  let densityOptions = $derived(densityKeys.map((value) => ({ value, label: m.settings.densities[value] })));
 
   // 自定义模板的输入草稿：有效时稍后自动保存，无效时只提示不保存
   let draft = $state("");
   let draftInput = $state<HTMLInputElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
-  let preview = $derived(cfg ? renderTemplate(cfg.folder_layout === "custom" ? draft : templateOf(cfg.folder_layout, "")) : null);
+  let preview = $derived(
+    cfg ? renderTemplate(cfg.folder_layout === "custom" ? draft : templateOf(cfg.folder_layout, ""), locale) : null,
+  );
 
   function selectLayout(v: FolderLayout) {
     if (!cfg) return;
@@ -139,7 +144,7 @@
 
   function onDraftInput() {
     clearTimeout(saveTimer);
-    if ("error" in renderTemplate(draft)) return;
+    if ("error" in renderTemplate(draft, locale)) return;
     saveTimer = setTimeout(() => update("folder_template", draft), 400);
   }
 
@@ -162,25 +167,26 @@
   });
 
   function statusLabel(j: JobRow): { text: string; tone: string } {
+    const st = m.settings.about.status;
     switch (j.status) {
       case "done":
-        return { text: "完成", tone: "tone-ok" };
+        return { text: st.done, tone: "tone-ok" };
       case "no_new_files":
-        return { text: "无新文件", tone: "tone-ac" };
+        return { text: st.no_new_files, tone: "tone-ac" };
       case "failed":
-        return { text: "失败", tone: "tone-dg" };
+        return { text: st.failed, tone: "tone-dg" };
       case "running":
-        return { text: "进行中", tone: "tone-ac" };
+        return { text: st.running, tone: "tone-ac" };
       case "waiting":
-        return { text: "等待目标盘", tone: "tone-wn" };
+        return { text: st.waiting, tone: "tone-wn" };
       default:
-        return { text: "已中断", tone: "tone-wn" };
+        return { text: st.interrupted, tone: "tone-wn" };
     }
   }
 </script>
 
 <div class="window">
-  <nav class="sidebar" aria-label="设置分区">
+  <nav class="sidebar" aria-label={m.settings.navAria}>
     {#each pages as p (p.id)}
       <button class="nav" class:active={page === p.id} aria-current={page === p.id ? "page" : undefined} onclick={() => selectPage(p.id)}>
         {p.label}
@@ -190,37 +196,37 @@
 
   <main class="content">
     {#if !cfg}
-      <div class="muted">正在载入…</div>
+      <div class="muted">{m.common.loading}</div>
     {:else if page === "backup"}
-      <h1 class="title">备份</h1>
+      <h1 class="title">{m.settings.pages.backup}</h1>
 
       <section>
-        <h2>目标</h2>
+        <h2>{m.settings.backup.destinationSection}</h2>
         <div class="group">
           <div class="row">
             <div class="col">
-              <span>备份到</span>
-              <span class="mono muted selectable path">{cfg.target_path ?? "尚未选择"}</span>
+              <span>{m.settings.backup.backupTo}</span>
+              <span class="mono muted selectable path">{cfg.target_path ?? m.settings.backup.notSelected}</span>
               {#if target?.configured}
                 <span class="small" style="color: {target.connected ? 'var(--ok)' : 'var(--wn)'}">
                   {target.connected
-                    ? `已连接${target.free_bytes != null ? ` · ${fmtBytes(target.free_bytes)} 可用` : ""}`
-                    : "未连接 · 插卡后会等待它接入"}
+                    ? m.settings.backup.connected(target.free_bytes != null ? fmtBytes(target.free_bytes) : null)
+                    : m.settings.backup.disconnectedHint}
                 </span>
               {/if}
             </div>
-            <button class="btn sm" onclick={changeTarget}>{cfg.target_path ? "更改…" : "选择…"}</button>
+            <button class="btn sm" onclick={changeTarget}>{cfg.target_path ? m.common.changeEllipsis : m.common.chooseEllipsis}</button>
           </div>
           <div class="row">
             <div class="col">
-              <span>文件夹命名</span>
+              <span>{m.settings.backup.folderNaming}</span>
               {#if preview && "path" in preview}
                 <span class="mono muted small path">{preview.path}</span>
               {/if}
             </div>
             <select
               class="select"
-              aria-label="文件夹命名"
+              aria-label={m.settings.backup.folderNaming}
               value={cfg.folder_layout}
               onchange={(e) => selectLayout(e.currentTarget.value as FolderLayout)}
             >
@@ -234,7 +240,7 @@
               <input
                 class="field mono"
                 class:invalid={preview && "error" in preview}
-                aria-label="自定义文件夹模板"
+                aria-label={m.settings.backup.customTemplateAria}
                 spellcheck="false"
                 autocomplete="off"
                 placeholder={PRESETS.date}
@@ -242,136 +248,157 @@
                 bind:value={draft}
                 oninput={onDraftInput}
               />
-              <div class="vars" role="group" aria-label="插入变量">
-                {#each VARIABLES as v (v.name)}
+              <div class="vars" role="group" aria-label={m.settings.backup.insertVarAria}>
+                {#each variables as v (v.name)}
                   <button class="btn sm" title={v.hint} onclick={() => insertVariable(v.name)}>{v.label}</button>
                 {/each}
               </div>
               {#if preview && "error" in preview}
                 <span class="small" style="color: var(--dg)">{preview.error}</span>
               {:else}
-                <span class="small muted">用 / 分隔每一层文件夹，变量可以和文字混写，例如 {"{date} {camera}"}</span>
+                <span class="small muted">{m.settings.backup.templateHelp}</span>
               {/if}
             </div>
           {/if}
           <div class="row">
             <div class="col">
-              <span>备份代理文件</span>
-              <span class="small muted">DJI .LRF、GoPro / Insta360 .LRV、Sony SUB 目录里的低码率预览，可由原片重新生成</span>
+              <span>{m.settings.backup.backupProxies}</span>
+              <span class="small muted">{m.settings.backup.backupProxiesSub}</span>
             </div>
-            <Switch label="备份代理文件" checked={cfg.backup_proxies} onchange={(v) => update("backup_proxies", v)} />
+            <Switch label={m.settings.backup.backupProxies} checked={cfg.backup_proxies} onchange={(v) => update("backup_proxies", v)} />
           </div>
         </div>
       </section>
 
       <section>
-        <h2>完成后</h2>
+        <h2>{m.settings.backup.afterBackupSection}</h2>
         <div class="group">
           <div class="row">
             <div class="col">
-              <span>复制后逐个校验</span>
-              <span class="small muted">从 SSD 回读，确认每个文件与卡上一致</span>
+              <span>{m.settings.backup.verifyEach}</span>
+              <span class="small muted">{m.settings.backup.verifyEachSub}</span>
             </div>
-            <Switch label="复制后逐个校验" checked={cfg.verify} onchange={(v) => update("verify", v)} />
+            <Switch label={m.settings.backup.verifyEach} checked={cfg.verify} onchange={(v) => update("verify", v)} />
           </div>
           <div class="row">
             <div class="col">
-              <span>同时回读存储卡</span>
-              <span class="small muted">偏执模式：再读一遍卡上的原文件，耗时约翻倍</span>
+              <span>{m.settings.backup.paranoidVerify}</span>
+              <span class="small muted">{m.settings.backup.paranoidVerifySub}</span>
             </div>
-            <Switch label="同时回读存储卡" checked={cfg.paranoid_verify} onchange={(v) => update("paranoid_verify", v)} />
+            <Switch label={m.settings.backup.paranoidVerify} checked={cfg.paranoid_verify} onchange={(v) => update("paranoid_verify", v)} />
           </div>
           <div class="row">
             <div class="col">
-              <span>校验通过后弹出卡</span>
-              <span class="small muted">失败时不会弹出</span>
+              <span>{m.settings.backup.autoEject}</span>
+              <span class="small muted">{m.settings.backup.autoEjectSub}</span>
             </div>
-            <Switch label="校验通过后弹出卡" checked={cfg.auto_eject} onchange={(v) => update("auto_eject", v)} />
+            <Switch label={m.settings.backup.autoEject} checked={cfg.auto_eject} onchange={(v) => update("auto_eject", v)} />
           </div>
         </div>
       </section>
 
       <section>
-        <h2>显示</h2>
+        <h2>{m.settings.backup.displaySection}</h2>
         <div class="group">
           <div class="row">
-            <span>弹窗信息量</span>
-            <Segmented label="弹窗信息量" value={cfg.popover_density} options={densityOptions} onchange={(v) => update("popover_density", v)} />
+            <span>{m.settings.backup.popoverDensity}</span>
+            <Segmented label={m.settings.backup.popoverDensity} value={cfg.popover_density} options={densityOptions} onchange={(v) => update("popover_density", v)} />
           </div>
         </div>
       </section>
     {:else if page === "general"}
-      <h1 class="title">通用</h1>
+      <h1 class="title">{m.settings.pages.general}</h1>
       <section>
-        <h2>启动</h2>
+        <h2>{m.settings.general.languageSection}</h2>
         <div class="group">
           <div class="row">
             <div class="col">
-              <span>登录时打开 Offload</span>
-              <span class="small muted">常驻菜单栏，插卡即备份</span>
+              <span>{m.settings.general.languageLabel}</span>
+              <span class="small muted">{m.settings.general.languageSub}</span>
             </div>
-            <Switch label="登录时打开 Offload" checked={cfg.launch_at_login} onchange={(v) => update("launch_at_login", v)} />
-          </div>
-          <div class="row">
-            <span>首次引导</span>
-            <button class="btn sm" onclick={() => api.showOnboarding()}>重新查看…</button>
+            <select
+              class="select"
+              aria-label={m.settings.general.languageLabel}
+              value={cfg.language}
+              onchange={(e) => update("language", e.currentTarget.value as Language)}
+            >
+              {#each langOpts as o (o.value)}
+                <option value={o.value}>{o.label}</option>
+              {/each}
+            </select>
           </div>
         </div>
       </section>
       <section>
-        <h2>建议</h2>
+        <h2>{m.settings.general.startupSection}</h2>
+        <div class="group">
+          <div class="row">
+            <div class="col">
+              <span>{m.settings.general.launchAtLogin}</span>
+              <span class="small muted">{m.settings.general.launchAtLoginSub}</span>
+            </div>
+            <Switch label={m.settings.general.launchAtLogin} checked={cfg.launch_at_login} onchange={(v) => update("launch_at_login", v)} />
+          </div>
+          <div class="row">
+            <span>{m.settings.general.onboardingLabel}</span>
+            <button class="btn sm" onclick={() => api.showOnboarding()}>{m.settings.general.showOnboarding}</button>
+          </div>
+        </div>
+      </section>
+      <section>
+        <h2>{m.settings.general.tipsSection}</h2>
         <div class="callout tone-ac">
           <Icon name="info" color="var(--acink)" />
           <div class="body">
-            <span class="h">避免「照片」App 抢占存储卡</span>
-            <span class="small">打开「图像捕捉」，选中相机卡，把“连接此设备时打开”设为“无”。</span>
+            <span class="h">{m.settings.general.photosTipTitle}</span>
+            <span class="small">{m.settings.general.photosTipBody}</span>
           </div>
         </div>
       </section>
     {:else if page === "notifications"}
-      <h1 class="title">通知</h1>
+      <h1 class="title">{m.settings.pages.notifications}</h1>
       <section>
         <div class="group">
           <div class="row">
             <div class="col">
-              <span>开始备份时</span>
-              <span class="small muted">正在备份「EOS_DIGITAL」：312 个新文件，48.2 GB</span>
+              <span>{m.settings.notifications.onStart}</span>
+              <span class="small muted">{m.settings.notifications.onStartPreview}</span>
             </div>
-            <Switch label="开始备份时通知" checked={cfg.notify_start} onchange={(v) => update("notify_start", v)} />
+            <Switch label={m.settings.notifications.onStartAria} checked={cfg.notify_start} onchange={(v) => update("notify_start", v)} />
           </div>
           <div class="row">
             <div class="col">
-              <span>完成、出错或等待目标盘时</span>
-              <span class="small muted">已备份 312 个文件并全部校验，卡已弹出</span>
+              <span>{m.settings.notifications.onFinish}</span>
+              <span class="small muted">{m.settings.notifications.onFinishPreview}</span>
             </div>
-            <Switch label="完成或出错时通知" checked={cfg.notify_finish} onchange={(v) => update("notify_finish", v)} />
+            <Switch label={m.settings.notifications.onFinishAria} checked={cfg.notify_finish} onchange={(v) => update("notify_finish", v)} />
           </div>
         </div>
-        <p class="small muted">通知的样式和声音可在“系统设置 › 通知 › Offload”中调整。</p>
+        <p class="small muted">{m.settings.notifications.systemHint}</p>
       </section>
     {:else if page === "about"}
-      <h1 class="title">关于</h1>
+      <h1 class="title">{m.settings.pages.about}</h1>
       <div class="about">
         <div class="plate tone-ac big"><Icon name="card-up" size={28} /></div>
         <div class="col">
           <span class="h">Offload {info?.version ?? ""}</span>
-          <span class="small muted">插入相机卡，自动备份到 SSD。只读源卡，校验通过前绝不弹出。</span>
+          <span class="small muted">{m.settings.about.tagline}</span>
         </div>
       </div>
 
       <section>
-        <h2>最近备份</h2>
+        <h2>{m.settings.about.recentSection}</h2>
         {#if jobs.length === 0}
-          <div class="group"><div class="row muted">还没有备份记录</div></div>
+          <div class="group"><div class="row muted">{m.settings.about.noHistory}</div></div>
         {:else}
           <div class="group">
             {#each jobs as j (j.id)}
               {@const s = statusLabel(j)}
               <div class="row">
                 <div class="col">
-                  <span>{j.card_name ?? "存储卡"}</span>
+                  <span>{j.card_name ?? m.common.cardDefault}</span>
                   <span class="small muted num">
-                    {fmtWhen(j.started_at)} · {j.copied} 个新文件{j.skipped ? `，跳过 ${j.skipped} 个` : ""}{j.bytes ? ` · ${fmtBytes(j.bytes)}` : ""}
+                    {m.settings.about.jobSummary(fmtWhen(j.started_at, locale), j.copied, j.skipped, j.bytes ? fmtBytes(j.bytes) : null)}
                   </span>
                   {#if j.error}<span class="small" style="color: var(--dg)">{j.error}</span>{/if}
                 </div>
@@ -384,11 +411,11 @@
 
       {#if info}
         <section>
-          <h2>增量记录</h2>
+          <h2>{m.settings.about.manifestSection}</h2>
           <div class="group">
             <div class="row">
               <div class="col">
-                <span>已记录 {info.files_recorded} 个文件</span>
+                <span>{m.settings.about.filesRecorded(info.files_recorded)}</span>
                 <span class="mono muted small selectable path">{info.manifest_path}</span>
               </div>
             </div>
@@ -396,7 +423,7 @@
         </section>
       {/if}
       <div>
-        <button class="btn sm" onclick={() => api.quit()}>退出 Offload</button>
+        <button class="btn sm" onclick={() => api.quit()}>{m.common.quitApp}</button>
       </div>
     {/if}
 

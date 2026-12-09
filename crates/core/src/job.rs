@@ -11,6 +11,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::config::Config;
 use crate::copier::{copy_verified, CopyError, CopyOptions};
+use crate::i18n::Locale;
 use crate::manifest::{FileRecord, Manifest};
 use crate::planner::{self, PlanInput};
 use crate::platform::{Ejector, SleepGuard};
@@ -50,34 +51,147 @@ pub enum Notice {
 }
 
 impl Notice {
-    pub fn title(&self) -> String {
+    pub fn title(&self, locale: Locale) -> String {
         match self {
-            Self::Started { card, .. } => format!("正在备份「{card}」"),
-            Self::Done { .. } => "备份完成".into(),
-            Self::NoNewFiles { .. } => "没有新文件".into(),
-            Self::Failed { reason: FailReason::VerifyFailed { count, .. }, .. } => format!("{count} 个文件校验未通过"),
-            Self::Failed { .. } => "备份已停止".into(),
-            Self::WaitingForTarget { .. } => "等待目标盘".into(),
+            Self::Started { card, .. } => match locale {
+                Locale::Zh => format!("正在备份「{card}」"),
+                Locale::Ja => format!("「{card}」をバックアップ中"),
+                Locale::En => format!("Backing up \"{card}\""),
+            },
+            Self::Done { .. } => match locale {
+                Locale::Zh => "备份完成".into(),
+                Locale::Ja => "バックアップ完了".into(),
+                Locale::En => "Backup Complete".into(),
+            },
+            Self::NoNewFiles { .. } => match locale {
+                Locale::Zh => "没有新文件".into(),
+                Locale::Ja => "新しいファイルはありません".into(),
+                Locale::En => "No New Files".into(),
+            },
+            Self::Failed { reason: FailReason::VerifyFailed { count, .. }, .. } => match locale {
+                Locale::Zh => format!("{count} 个文件校验未通过"),
+                Locale::Ja => format!("{count} 件のファイルの検証に失敗"),
+                Locale::En => {
+                    if *count == 1 {
+                        "1 file failed verification".into()
+                    } else {
+                        format!("{count} files failed verification")
+                    }
+                }
+            },
+            Self::Failed { .. } => match locale {
+                Locale::Zh => "备份已停止".into(),
+                Locale::Ja => "バックアップが停止しました".into(),
+                Locale::En => "Backup Stopped".into(),
+            },
+            Self::WaitingForTarget { .. } => match locale {
+                Locale::Zh => "等待目标盘".into(),
+                Locale::Ja => "保存先ドライブを待機中".into(),
+                Locale::En => "Waiting for Destination".into(),
+            },
         }
     }
 
-    pub fn body(&self) -> String {
+    pub fn body(&self, locale: Locale) -> String {
         match self {
-            Self::Started { files, bytes, .. } => format!("{files} 个新文件，{}", fmt_bytes(*bytes)),
-            Self::Done { files, ejected: true, .. } => format!("已备份 {files} 个文件并全部校验，卡已弹出"),
-            Self::Done { files, eject_error: Some(e), .. } => {
-                format!("已备份 {files} 个文件并全部校验，但卡未能弹出：{e}")
+            Self::Started { files, bytes, .. } => {
+                let sz = fmt_bytes(*bytes);
+                match locale {
+                    Locale::Zh => format!("{files} 个新文件，{sz}"),
+                    Locale::Ja => format!("新規 {files} 件、{sz}"),
+                    Locale::En => {
+                        if *files == 1 {
+                            format!("1 new file, {sz}")
+                        } else {
+                            format!("{files} new files, {sz}")
+                        }
+                    }
+                }
             }
-            Self::Done { files, auto_eject: false, .. } => format!("已备份 {files} 个文件并全部校验，可以拔出卡"),
-            Self::Done { files, .. } => format!("已备份 {files} 个文件并全部校验"),
-            Self::NoNewFiles { card, ejected: true } => format!("「{card}」没有新文件，卡已弹出"),
-            Self::NoNewFiles { card, .. } => format!("「{card}」没有新文件"),
-            Self::Failed { reason: FailReason::VerifyFailed { count, first }, .. } => {
-                let who = if *count == 1 { first.clone() } else { format!("{first} 等 {count} 个文件") };
-                format!("{who}需重新复制，原文件仍在卡上，卡未弹出")
+            Self::Done { files, ejected: true, .. } => match locale {
+                Locale::Zh => format!("已备份 {files} 个文件并全部校验，卡已弹出"),
+                Locale::Ja => format!("{files} 件のファイルを検証・バックアップし、カードを取り出しました"),
+                Locale::En => {
+                    if *files == 1 {
+                        "1 file backed up and verified. Card ejected.".into()
+                    } else {
+                        format!("{files} files backed up and verified. Card ejected.")
+                    }
+                }
+            },
+            Self::Done { files, eject_error: Some(e), .. } => match locale {
+                Locale::Zh => format!("已备份 {files} 个文件并全部校验，但卡未能弹出：{e}"),
+                Locale::Ja => format!("{files} 件のファイルを検証・バックアップしましたが、取り出せませんでした：{e}"),
+                Locale::En => {
+                    if *files == 1 {
+                        format!("1 file backed up and verified, but eject failed: {e}")
+                    } else {
+                        format!("{files} files backed up and verified, but eject failed: {e}")
+                    }
+                }
+            },
+            Self::Done { files, auto_eject: false, .. } => match locale {
+                Locale::Zh => format!("已备份 {files} 个文件并全部校验，可以拔出卡"),
+                Locale::Ja => format!("{files} 件のファイルを検証・バックアップしました。カードを取り外せます"),
+                Locale::En => {
+                    if *files == 1 {
+                        "1 file backed up and verified. You can remove the card.".into()
+                    } else {
+                        format!("{files} files backed up and verified. You can remove the card.")
+                    }
+                }
+            },
+            Self::Done { files, .. } => match locale {
+                Locale::Zh => format!("已备份 {files} 个文件并全部校验"),
+                Locale::Ja => format!("{files} 件のファイルを検証・バックアップしました"),
+                Locale::En => {
+                    if *files == 1 {
+                        "1 file backed up and verified.".into()
+                    } else {
+                        format!("{files} files backed up and verified.")
+                    }
+                }
+            },
+            Self::NoNewFiles { card, ejected: true } => match locale {
+                Locale::Zh => format!("「{card}」没有新文件，卡已弹出"),
+                Locale::Ja => format!("「{card}」に新しいファイルはありません。カードを取り出しました"),
+                Locale::En => format!("Nothing new on \"{card}\". Card ejected."),
+            },
+            Self::NoNewFiles { card, .. } => match locale {
+                Locale::Zh => format!("「{card}」没有新文件"),
+                Locale::Ja => format!("「{card}」に新しいファイルはありません"),
+                Locale::En => format!("Nothing new on \"{card}\"."),
+            },
+            Self::Failed { reason: FailReason::VerifyFailed { count, first }, .. } => match locale {
+                Locale::Zh => {
+                    let who = if *count == 1 { first.clone() } else { format!("{first} 等 {count} 个文件") };
+                    format!("{who}需重新复制，原文件仍在卡上，卡未弹出")
+                }
+                Locale::Ja => {
+                    let who = if *count == 1 { first.clone() } else { format!("{first} など {count} 件のファイル") };
+                    format!("{who}を再コピーしてください。元ファイルはカードに残っています（未取り出し）")
+                }
+                Locale::En => {
+                    if *count == 1 {
+                        format!("{first} needs to be copied again. Originals remain on the card (not ejected).")
+                    } else {
+                        format!("{count} files (including {first}) need to be copied again. Originals remain on the card (not ejected).")
+                    }
+                }
+            },
+            Self::Failed { reason, .. } => {
+                let msg = reason.message(locale);
+                match locale {
+                    Locale::Zh => format!("备份中断：{msg}，卡未弹出"),
+                    Locale::Ja => format!("バックアップ中断：{msg}（カードは取り出されていません）"),
+                    Locale::En => format!("Backup stopped: {msg}. Card not ejected."),
+                }
             }
-            Self::Failed { reason, .. } => format!("备份中断：{}，卡未弹出", reason.message()),
-            Self::WaitingForTarget { target, .. } => format!("未找到 {target}，接入后将自动继续，卡未弹出"),
+            Self::WaitingForTarget { target, .. } => match locale {
+                Locale::Zh => format!("未找到 {target}，接入后将自动继续，卡未弹出"),
+                Locale::Ja => format!("{target} が見つかりません。接続されると自動で再開します（未取り出し）"),
+                Locale::En => format!("{target} is not connected. Backup will resume once connected. Card not ejected."),
+            },
         }
     }
 }
@@ -153,7 +267,7 @@ impl Runner {
         let cfg = self.config();
         self.progress.begin(&job.name, job.capacity, cfg.target_name());
         if cfg.target_path.is_none() {
-            self.progress.fail(FailReason::NoTarget);
+            self.progress.fail(FailReason::NoTarget, cfg.locale());
         } else {
             self.progress.set_state(JobState::WaitingForTarget);
         }
@@ -250,19 +364,21 @@ impl Runner {
     }
 
     fn fail(&self, job: &Job, job_id: Option<i64>, reason: FailReason) -> Outcome {
+        let locale = self.config().locale();
         tracing::warn!(card = %job.name, ?reason, "job failed");
         if let Some(id) = job_id {
             let s = self.progress.snapshot();
-            let _ = self.manifest.job_finish(id, "failed", s.files_done, s.files_skipped, s.bytes_done, Some(&reason.message()), None);
+            let msg = reason.message(locale);
+            let _ = self.manifest.job_finish(id, "failed", s.files_done, s.files_skipped, s.bytes_done, Some(&msg), None);
         }
-        self.progress.fail(reason.clone());
+        self.progress.fail(reason.clone(), locale);
         let _ = self.notify.send(Notice::Failed { card: job.name.clone(), reason });
         Outcome::Failed
     }
 
     fn wait_for_target(&self, job: &Job, cfg: &Config) -> Outcome {
         self.progress.set_state(JobState::WaitingForTarget);
-        let target = cfg.target_name().unwrap_or_else(|| "目标盘".into());
+        let target = cfg.target_name().unwrap_or_else(|| cfg.locale().default_target_name().into());
         let _ = self.notify.send(Notice::WaitingForTarget { card: job.name.clone(), target });
         Outcome::Waiting
     }
@@ -274,7 +390,7 @@ impl Runner {
             self.progress.reset();
             return Outcome::Silent;
         }
-        let Some(target) = cfg.target_path.clone() else {
+        let Some(target) = cfg.resolved_target_path() else {
             // 挂起：用户选好目标后（TargetMounted）自动开始
             self.fail(job, None, FailReason::NoTarget);
             return Outcome::Waiting;
@@ -288,6 +404,7 @@ impl Runner {
             return self.fail(job, None, FailReason::Io { message: e.to_string() });
         }
         let layout = cfg.folder_template();
+        let locale = cfg.locale();
         let plan = match planner::plan(&PlanInput {
             card_root: &job.mount,
             card_id: &job.card_id,
@@ -296,6 +413,7 @@ impl Runner {
             layout: &layout,
             manifest: &self.manifest,
             include_proxies: cfg.backup_proxies,
+            locale,
         }) {
             Ok(p) => p,
             Err(e) => {
@@ -355,7 +473,7 @@ impl Runner {
 
         let _ = self.notify.send(Notice::Started { card: job.name.clone(), files: files_total, bytes: plan.bytes_total });
         self.progress.set_state(JobState::Copying);
-        let sleep_guard = SleepGuard::acquire("Offload 正在备份存储卡");
+        let sleep_guard = SleepGuard::acquire("Offload is backing up a memory card");
         let opts = CopyOptions { verify: cfg.verify, paranoid: cfg.paranoid_verify };
 
         let mut copied: Vec<&planner::CopyTask> = Vec::with_capacity(plan.tasks.len());
@@ -405,11 +523,12 @@ impl Runner {
                         drop(sleep_guard);
                         if !self.config().target_connected() {
                             if let Some(id) = job_id {
-                                let _ = self.manifest.job_finish(id, "waiting", copied.len() as u32, 0, 0, Some("目标盘已断开"), None);
+                                let msg = FailReason::TargetLost.message(self.config().locale());
+                                let _ = self.manifest.job_finish(id, "waiting", copied.len() as u32, 0, 0, Some(&msg), None);
                             }
                             return self.wait_for_target(job, &cfg);
                         }
-                        if e.raw_os_error() == Some(libc::ENOSPC) {
+                        if crate::platform::is_disk_full(&e) {
                             let available = crate::platform::free_space(&target).unwrap_or(0);
                             let pending: u64 = plan.tasks.iter().filter(|t| !copied.iter().any(|c| c.rel_path == t.rel_path)).map(|t| t.size).sum();
                             return self.fail(
@@ -475,7 +594,7 @@ impl Runner {
         self.progress.set_state(JobState::Ejecting);
         match self.ejector.eject(&job.mount, &job.bsd) {
             Ok(()) => (true, None),
-            Err(e) => (false, Some(e.to_string())),
+            Err(e) => (false, Some(e.message(cfg.locale()))),
         }
     }
 }
@@ -523,7 +642,9 @@ mod tests {
         assert!(s.ejected);
         let notices: Vec<_> = nrx.try_iter().collect();
         assert!(matches!(notices[0], Notice::Started { files: 2, .. }));
-        assert_eq!(notices[1].body(), "已备份 2 个文件并全部校验，卡已弹出");
+        assert_eq!(notices[1].body(Locale::Zh), "已备份 2 个文件并全部校验，卡已弹出");
+        assert_eq!(notices[1].body(Locale::Ja), "2 件のファイルを検証・バックアップし、カードを取り出しました");
+        assert_eq!(notices[1].body(Locale::En), "2 files backed up and verified. Card ejected.");
 
         // 第二次插入：全部跳过，且同一会话内静默
         assert!(matches!(r.run_job(&job(card.path())), Outcome::Silent));
@@ -542,7 +663,7 @@ mod tests {
         fs::write(card.path().join("DCIM/100CANON/A.JPG"), b"x").unwrap();
         assert!(matches!(r.run_job(&job(card.path())), Outcome::Waiting));
         assert_eq!(progress.state(), JobState::WaitingForTarget);
-        assert!(nrx.try_recv().unwrap().body().contains("接入后将自动继续"));
+        assert!(nrx.try_recv().unwrap().body(Locale::Zh).contains("接入后将自动继续"));
     }
 
     /// 两张卡依次插入、内容各一个文件；返回卡的临时目录（需保持存活）
@@ -628,14 +749,24 @@ mod tests {
     #[test]
     fn notice_texts_match_spec() {
         let n = Notice::Started { card: "EOS_DIGITAL".into(), files: 312, bytes: 48_200_000_000 };
-        assert_eq!(n.title(), "正在备份「EOS_DIGITAL」");
-        assert_eq!(n.body(), "312 个新文件，48.2 GB");
+        assert_eq!(n.title(Locale::Zh), "正在备份「EOS_DIGITAL」");
+        assert_eq!(n.body(Locale::Zh), "312 个新文件，48.2 GB");
+        assert_eq!(n.title(Locale::Ja), "「EOS_DIGITAL」をバックアップ中");
+        assert_eq!(n.body(Locale::Ja), "新規 312 件、48.2 GB");
+        assert_eq!(n.title(Locale::En), "Backing up \"EOS_DIGITAL\"");
+        assert_eq!(n.body(Locale::En), "312 new files, 48.2 GB");
+
         let f = Notice::Failed {
             card: "x".into(),
             reason: FailReason::NoSpace { need_bytes: 12_400_000_000, available_bytes: 0, pending_bytes: 0 },
         };
-        assert_eq!(f.body(), "备份中断：目标盘空间不足（还需 12.4 GB），卡未弹出");
+        assert_eq!(f.body(Locale::Zh), "备份中断：目标盘空间不足（还需 12.4 GB），卡未弹出");
+        assert_eq!(f.body(Locale::Ja), "バックアップ中断：保存先ドライブの空き容量が不足しています（あと 12.4 GB 必要）（カードは取り出されていません）");
+        assert_eq!(f.body(Locale::En), "Backup stopped: Not enough space on destination (12.4 GB more needed). Card not ejected.");
+
         let v = Notice::Failed { card: "x".into(), reason: FailReason::VerifyFailed { count: 2, first: "IMG_4833.CR3".into() } };
-        assert_eq!(v.title(), "2 个文件校验未通过");
+        assert_eq!(v.title(Locale::Zh), "2 个文件校验未通过");
+        assert_eq!(v.title(Locale::Ja), "2 件のファイルの検証に失敗");
+        assert_eq!(v.title(Locale::En), "2 files failed verification");
     }
 }

@@ -2,8 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>zh-Hans</string>
+    <string>ja</string>
+  </array>
   <key>NSRemovableVolumesUsageDescription</key>
-  <string>Offload 需要读取相机存储卡并把照片写入你选择的 SSD。文件只在本机复制，不会上传。</string>
+  <string>Offload needs access to removable volumes to read your camera card and write photos to your chosen SSD. Files are copied locally and never uploaded.</string>
   <key>LSUIElement</key>
   <true/>
 </dict>

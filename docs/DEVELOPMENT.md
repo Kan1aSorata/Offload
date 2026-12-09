@@ -1,38 +1,43 @@
-# Offload 开发文档
+# Offload Development Guide
 
-常驻菜单栏的 macOS 小工具：插入含 DCIM 的存储卡后，自动把照片和视频增量备份到指定 SSD，按 `年/月/日` 归档，逐文件 xxh3-128 校验，全部通过后自动弹出卡。
+English · [简体中文](DEVELOPMENT.zh-CN.md) · [日本語](DEVELOPMENT.ja.md)
 
-- 轻量：常驻内存约 50 MB 以内（调试构建实测 48 MB），无 Dock 图标
-- 无感：插卡后全程无需点击
-- 极速：读写流水线 + 8 MB 分块，总耗时约等于 max(读, 写)
-- 安全：只读源卡；`F_NOCACHE` 回读目标盘校验；`.offload-part` + 原子重命名；校验通过前绝不弹卡
+A lightweight macOS menu bar utility: when a memory card containing `DCIM` is inserted, Offload incrementally backs up photos and videos to your chosen SSD, organizes them by `YYYY/MM/DD`, verifies every file with `xxh3-128`, and automatically ejects the card once everything passes.
 
-## 工程结构
+- **Lightweight**: ~50 MB resident memory (measured ~48 MB in debug build), no Dock icon
+- **Zero-touch**: No clicks needed after inserting a card
+- **Fast**: Pipelined reader/writer with 8 MB chunks — total time is roughly `max(read, write)`
+- **Safe**: Read-only on the source card; `F_NOCACHE` read-back verification from the destination drive; `.offload-part` + atomic rename; never ejects before verification succeeds
+- **Trilingual**: Built-in English, Simplified Chinese, and Japanese support across the UI, tray menu, notifications, and macOS bundle strings
 
-```
+## Project Structure
+
+```text
 Offload/
-├── crates/core/              # 纯 Rust 库，无 Tauri 依赖
-│   ├── platform/mod.rs       # trait VolumeWatcher / Ejector、卷信息、F_NOCACHE
-│   ├── platform/macos.rs     # DiskArbitration 监听、diskutil 弹出、IOPMAssertion
-│   ├── platform/windows.rs   # 预留
-│   ├── detector.rs           # 卡识别：DCIM、非 /、非目标盘；去抖；UUID / 兜底标识
-│   ├── planner.rs            # 扫描、EXIF 日期、附属文件归组、跳过/重命名、空间检查
-│   ├── copier.rs             # 边拷贝边哈希、回读校验、原子重命名
-│   ├── manifest.rs           # SQLite 增量记录与任务历史
-│   ├── job.rs                # 任务队列与状态机、系统通知文案
-│   ├── progress.rs           # 状态快照、3 秒滑动平均速度、暂停/取消
-│   └── service.rs            # watcher → detector → runner 串联
-├── crates/cli/               # 调试工具：offload-cli watch | plan | copy | backup | volumes
-├── src-tauri/                # 托盘、窗口、通知、命令、10 Hz 事件桥接
-├── ui/                       # 菜单栏弹窗、设置窗口、首次引导（Svelte 5）
-└── scripts/gen_icons.py      # 生成应用图标与菜单栏模板图标
+├── crates/core/              # Pure Rust core library, no Tauri dependency
+│   ├── platform/mod.rs       # VolumeWatcher / Ejector traits, volume info, F_NOCACHE
+│   ├── platform/macos.rs     # DiskArbitration watcher, diskutil eject, IOPMAssertion, F_NOCACHE
+│   ├── platform/windows.rs   # WM_DEVICECHANGE watcher, CfgMgr32/IOCTL eject, FILE_FLAG_NO_BUFFERING, SleepGuard
+│   ├── i18n.rs               # Language/Locale resolution (CFLocale / GetUserDefaultLocaleName + env)
+│   ├── detector.rs           # Card detection: DCIM, not /, not target drive; debounce; UUID / fallback ID
+│   ├── planner.rs            # Scanning, EXIF dates, sidecar grouping, skip/rename, space check
+│   ├── layout.rs             # Folder template parsing, validation, and rendering
+│   ├── copier.rs             # Pipelined copy + xxh3-128 hashing, read-back verification, atomic rename
+│   ├── manifest.rs           # SQLite incremental index and job history
+│   ├── job.rs                # Job queue, state machine, localized system notifications
+│   ├── progress.rs           # Status snapshot, 3-second rolling speed, pause/cancel
+│   └── service.rs            # Wires watcher → detector → runner
+├── crates/cli/               # Debug CLI: offload-cli watch | plan | copy | backup | volumes
+├── src-tauri/                # Tray, windows, notifications, commands, 10 Hz event bridge, .lproj strings
+├── ui/                       # Menu bar popover, settings, onboarding (Svelte 5 + i18n.ts)
+└── scripts/gen_icons.py      # Generates app icons and menu bar template icons
 ```
 
-状态机：`Detected → Scanning → Copying → Verifying → Ejecting → Done`；任一步出错进入 `Failed(reason)`；目标盘未连接时进入 `WaitingForTarget`，目标盘挂载后自动继续。
+State machine: `Detected → Scanning → Copying → Verifying → Ejecting → Done`. Any error enters `Failed(reason)`. When the destination drive is disconnected, jobs enter `WaitingForTarget` and automatically resume once the drive mounts.
 
-## 开发
+## Development
 
-需要 Rust（stable）、Node 与 pnpm、Xcode 命令行工具。
+Requires Rust (stable), Node.js with pnpm, and Xcode Command Line Tools.
 
 ```bash
 pnpm install
@@ -42,15 +47,15 @@ pnpm install
 pnpm tauri dev
 ```
 
-只调界面时可以在浏览器里预览（注入了模拟数据，不连 Rust）：
+To preview the UI in a regular browser (mocked Tauri IPC, no Rust required):
 
 ```bash
 pnpm dev
 ```
 
-然后打开 `http://localhost:1420/?state=copying#/popover`。`state` 可选 `idle`、`scanning`、`copying`、`paused`、`done`、`nonew`、`nospace`、`verify`、`removed`、`waiting`、`notarget`；把 `#/popover` 换成 `#/settings` 或 `#/onboarding` 查看其他窗口，加 `&density=compact|detailed` 查看弹窗信息量。
+Open `http://localhost:1420/?state=copying#/popover`. Supported `state` values: `idle`, `scanning`, `copying`, `checking`, `syncing`, `paused`, `done`, `nonew`, `nospace`, `verify`, `removed`, `waiting`, `notarget`. Replace `#/popover` with `#/settings` or `#/onboarding` to inspect other windows. Add `&density=compact|standard|detailed` to preview popover detail levels, and `&lang=en|zh|ja` to preview any language.
 
-测试与检查：
+Tests and type checking:
 
 ```bash
 cargo test --workspace
@@ -60,17 +65,17 @@ cargo test --workspace
 pnpm check
 ```
 
-## 发布
+## Release
 
-不上 Mac App Store：自动读卡与 `diskutil` 弹出在 App Sandbox 下无法实现，改用 Developer ID 签名 + 公证，发布到 GitHub Releases。需要钥匙串里有 `Developer ID Application` 证书（只有账号持有人能创建），以及已登录的 App Store Connect 命令行工具 `asc`（`brew install asc`）。
+Offload is not distributed on the Mac App Store because automatic card access and `diskutil` ejection are incompatible with App Sandbox. Instead, it is signed with Developer ID, notarized by Apple, and published to GitHub Releases. Manual releases require a `Developer ID Application` certificate in Keychain and the `asc` CLI (`brew install asc`).
 
-1. 构建签名的通用版 `.app`（Hardened Runtime 由 Tauri 默认开启）：
+1. Build the signed Universal `.app` (Hardened Runtime is enabled by Tauri by default):
 
 ```bash
 APPLE_SIGNING_IDENTITY="Developer ID Application: FENGYU HE (6HBNF3C945)" pnpm tauri build --target universal-apple-darwin --bundles app
 ```
 
-2. 打 zip 提交公证，通过后装订到 `.app`：
+2. Zip, submit for notarization, and staple to `.app`:
 
 ```bash
 ditto -c -k --keepParent target/universal-apple-darwin/release/bundle/macos/Offload.app Offload-app.zip
@@ -84,92 +89,112 @@ asc notarization submit --file Offload-app.zip --wait --timeout 2h
 asc notarization staple --file target/universal-apple-darwin/release/bundle/macos/Offload.app --confirm
 ```
 
-3. 用装订后的 `.app` 加 `/Applications` 快捷方式做 dmg（`hdiutil create -format UDZO`），`codesign --timestamp` 签名后同样提交公证并装订。这样直接打开 dmg、拖进「应用程序」后离线启动都能通过 Gatekeeper。
+3. Package the stapled `.app` with an `/Applications` symlink into a DMG (`hdiutil create -format UDZO`), sign with `codesign --timestamp`, then notarize and staple the DMG as well so Gatekeeper passes offline after dragging into Applications.
 
-团队首次公证可能要一个小时以上，超时后用 `asc notarization status --id <ID>` 继续查，不要重复提交。
+A team's first notarization can take over an hour. If it times out, check status with `asc notarization status --id <ID>` instead of resubmitting.
 
-### 自动发布（GitHub Actions）
+### Automated Releases (GitHub Actions)
 
-推送 `v*` 标签后，`.github/workflows/release.yml` 会在 macOS 上编译通用版、签名、公证 `.app` 与 `.dmg`，并发布到 Releases（文件名固定为 `Offload.dmg`，README 的下载链接始终指向最新版）。平时每次推送和 PR 由 `.github/workflows/ci.yml` 跑测试与类型检查。
+Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds both platforms in parallel and publishes them together to GitHub Releases:
 
-**一次性配置**：在 GitHub 仓库 Settings › Secrets and variables › Actions 添加以下 5 个 Repository secrets。
+- **macOS**: Universal binary (`Offload.dmg`), Developer ID signed & notarized
+- **Windows**: x64 NSIS installer (`Offload-Setup.exe`), signed via **Azure Trusted Signing** (signs `Offload.exe`, uninstaller, and installer)
 
-| 名称 | 内容 |
+Every push and PR runs type checks and tests on both `macos-latest` and `windows-latest` via `.github/workflows/ci.yml`.
+
+**One-time setup (macOS)**: Add these 5 repository secrets in GitHub **Settings › Secrets and variables › Actions**:
+
+| Secret | Value |
 | --- | --- |
-| `APPLE_CERTIFICATE` | `Developer ID Application` 证书导出的 `.p12`，转成 base64 |
-| `APPLE_CERTIFICATE_PASSWORD` | 导出 `.p12` 时设的密码 |
-| `APPLE_API_KEY_ID` | App Store Connect API 密钥的 Key ID |
-| `APPLE_API_ISSUER` | App Store Connect API 的 Issuer ID |
-| `APPLE_API_KEY` | 下载的 `AuthKey_<KeyID>.p8` 文件的全部文本内容 |
+| `APPLE_CERTIFICATE` | Base64-encoded `.p12` exported from the `Developer ID Application` certificate |
+| `APPLE_CERTIFICATE_PASSWORD` | Password set when exporting the `.p12` |
+| `APPLE_API_KEY_ID` | App Store Connect API Key ID |
+| `APPLE_API_ISSUER` | App Store Connect API Issuer ID |
+| `APPLE_API_KEY` | Full text contents of the downloaded `AuthKey_<KeyID>.p8` file |
 
-1. 证书：打开「钥匙串访问」，在「我的证书」里右键 `Developer ID Application: …` → 导出为 `.p12` 并设密码；然后 `base64 -i 证书.p12 | pbcopy`，粘贴为 `APPLE_CERTIFICATE`
-2. 公证密钥：App Store Connect › 用户和访问 › 集成 › App Store Connect API，生成一个密钥（角色选「开发者」即可），记下 Key ID 与页面上方的 Issuer ID，下载 `.p8`（只能下载一次）；`pbcopy < AuthKey_XXXX.p8` 后粘贴为 `APPLE_API_KEY`。若 `asc` 已在用某个 API 密钥且 `.p8` 还在，也可直接复用
+1. **Certificate**: Open Keychain Access › My Certificates, right-click `Developer ID Application: …` → Export as `.p12` with a password; run `base64 -i cert.p12 | pbcopy` and paste into `APPLE_CERTIFICATE`.
+2. **Notarization key**: In App Store Connect › Users and Access › Integrations › App Store Connect API, generate a key (Developer role is sufficient), note the Key ID and Issuer ID, and download `.p8` (one-time download); run `pbcopy < AuthKey_XXXX.p8` and paste into `APPLE_API_KEY`.
 
-**发布新版本**：
+**One-time setup (Windows — Azure Trusted Signing)**: Add these 6 repository secrets in GitHub **Settings › Secrets and variables › Actions**:
 
-1. 把 `Cargo.toml`（`[workspace.package]`）、`package.json`、`src-tauri/tauri.conf.json` 里的版本号改成新版本，合并到 main（同时执行一次 `cargo update -w` 更新 `Cargo.lock`）
-2. 在 main 上打标签并推送，标签必须与版本号一致：
+| Secret | Value |
+| --- | --- |
+| `AZURE_TENANT_ID` | Microsoft Entra ID (Azure AD) Tenant ID |
+| `AZURE_CLIENT_ID` | App Registration / Service Principal Application (client) ID |
+| `AZURE_CLIENT_SECRET` | Client secret value generated for the Service Principal |
+| `AZURE_SIGNING_ENDPOINT` | Regional endpoint URL, e.g. `https://eus.codesigning.azure.net` |
+| `AZURE_SIGNING_ACCOUNT` | Trusted Signing account name |
+| `AZURE_SIGNING_PROFILE` | Certificate profile name (Public Trust) |
+
+1. Create a **Trusted Signing Account** in Azure Portal, complete **Identity Validation**, and create a **Public Trust** certificate profile.
+2. Register an application in **Microsoft Entra ID › App registrations**, create a client secret, and note `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
+3. In your Trusted Signing Account › **Access control (IAM)**, assign the **Trusted Signing Certificate Profile Signer** role to that application.
+4. During `release.yml`, `scripts/sign-windows.ps1` is hooked into Tauri's `bundle.windows.signCommand` using Microsoft's official `Microsoft.Trusted.Signing.Client` (`Azure.CodeSigning.Dlib.dll`) and timestamps every binary via `http://timestamp.acs.microsoft.com`. If none of the 6 secrets are set, the workflow emits a warning and builds an unsigned installer for testing; if only a subset is set, the build fails fast to prevent accidentally shipping an unsigned release.
+
+**Cutting a release**:
+
+1. Bump the version in `Cargo.toml` (`[workspace.package]`), `package.json`, and `src-tauri/tauri.conf.json`, run `cargo update -w` to sync `Cargo.lock`, and merge to `main`.
+2. Tag `main` and push (the tag must match the version):
 
 ```bash
 git checkout main && git pull
 git tag v0.3.0 && git push origin v0.3.0
 ```
 
-3. 在仓库的 Actions 页面查看进度，完成后 Release 自动出现。更新说明按合并过的 PR 自动生成，可事后在 Release 页面编辑
+3. Monitor progress in the repository's Actions tab. Once finished, the Release is published with auto-generated release notes (editable afterwards).
 
-标签与版本号不一致、测试失败或公证未通过时不会发布；公证失败会在日志里打印 Apple 返回的原因。
+If the tag does not match the version, tests fail, or notarization fails, nothing is published; notarization failure details are printed in the workflow log.
 
-## 命令行调试工具
+## CLI Debug Tool
 
 ```bash
 cargo run -p offload-cli -- watch
 ```
 
-打印每个磁盘事件的 UUID、路径、BSD 名、是否有 DCIM，用于验证扩展坞插拔、睡眠唤醒、多卡同插。
+Logs UUID, mount path, BSD name, and DCIM status for every disk event — useful for testing docks, sleep/wake, and multi-card insertion.
 
 ```bash
 cargo run -p offload-cli -- plan /Volumes/EOS_DIGITAL "/Volumes/Photos SSD/Cards" -v
 ```
 
-只打印计划：每组文件的日期来源（EXIF / mtime）、目标路径、跳过与重命名。加 `--proxies` 同时计入代理文件。
+Prints the backup plan without copying: date source (EXIF / mtime), destination path, skips, and renames. Pass `--proxies` to include proxy files.
 
 ```bash
-cargo run --release -p offload-cli -- copy <源文件> <目标文件>
+cargo run --release -p offload-cli -- copy <src> <dst>
 ```
 
-单文件拷贝并回读校验，显示吞吐；Ctrl-C 只会留下被清理的 `.offload-part`。
+Copies and read-back verifies a single file with throughput output; Ctrl-C cleanly removes the `.offload-part` temporary file.
 
 ```bash
 cargo run -p offload-cli -- backup /Volumes/EOS_DIGITAL "/Volumes/Photos SSD/Cards" --eject
 ```
 
-对一张卡执行完整流程（默认使用应用的 manifest，可用 `--manifest` 指定测试库）。
+Runs the full backup flow on a card (uses the app's manifest by default; pass `--manifest` for a test DB).
 
-## 归档与增量规则
+## Archiving & Incremental Rules
 
-- 目标路径默认 `<目标根>/YYYY/MM/DD/<原文件名>`；设置里可选 `相机/年/月/日`、`卡名/年/月/日`、`年/月/日/相机`、`年/月/日/卡名`，或自定义模板（`crates/core/src/layout.rs`）
-  - 模板用 `/` 分层，可用变量 `{year}` `{month}` `{day}` `{date}`（2026-10-20）`{camera}`（EXIF 型号）`{card}`（卷名），可与文字混写，如 `{year}/{date} {camera}`
-  - 没有 EXIF 型号的文件（如视频）用这张卡上最常见的型号，都没有时为「未知相机」
-  - 更改归档方式后，已备份的文件按 manifest 记录跳过，不会按新结构重复拷贝；只有新文件进入新结构
-  - CLI：`--layout date|camera|card|date-camera|date-card`，或 `--template "{year}/{month}/{day}/{camera}"`
-- 照片取 EXIF DateTimeOriginal（含 CR3/HEIF），视频与无 EXIF 的文件取 mtime
-- 附属文件（XMP、THM、XML、LRF）跟随同名主文件，包括 Sony `C0001.MP4` ↔ `C0001M01.XML`
-- manifest 有记录且目标仍在 → 跳过；目标存在、大小相同且头尾各 64 KB 一致 → 跳过并补记；否则整组加后缀 `_1`、`_2`（两台同型号机身拍出的同名、同大小无压缩 RAW 不会被误判为已备份）
-- 扫描 DCIM 下全部文件，以及其他目录中的已知媒体（如 `PRIVATE/M4ROOT/CLIP`）；忽略 `._*`、`.Spotlight-V100`、`.Trashes`、`.fseventsd`
-- 不备份卡索引与缩略图：Canon `DCIM/CANONMSC`、Sony `THMBNL`、`MEDIAPRO.XML`、`CUEUP.XML`
-- 代理文件（DJI `.LRF`、GoPro / Insta360 `.LRV`、Sony `PRIVATE/M4ROOT/SUB`）默认不备份，可在设置中打开
-- 多张卡依次排队；目标盘未连接时所有卡一起等待，接入后按插入顺序继续；「重试」会重新排队所有失败的卡
+- Default destination path: `<root>/YYYY/MM/DD/<original filename>`. Settings also offers `Camera/YYYY/MM/DD`, `Card/YYYY/MM/DD`, `YYYY/MM/DD/Camera`, `YYYY/MM/DD/Card`, and custom templates (`crates/core/src/layout.rs`).
+  - Templates separate levels with `/` and support `{year}`, `{month}`, `{day}`, `{date}` (`2026-10-20`), `{camera}` (EXIF model), and `{card}` (volume name), freely mixed with literal text (e.g., `{year}/{date} {camera}`).
+  - Files without an EXIF camera model (such as videos) inherit the most frequent model on the same card, falling back to a localized "Unknown Camera" folder if none exists.
+  - Changing the folder layout does not re-copy previously backed-up files (they are skipped via the manifest); only new files use the new structure.
+  - CLI: `--layout date|camera|card|date-camera|date-card`, or `--template "{year}/{month}/{day}/{camera}"`.
+- Photos use EXIF `DateTimeOriginal` (including CR3/HEIF); videos and files without EXIF use `mtime`.
+- Sidecar files (`XMP`, `THM`, `XML`, `LRF`) follow their primary file, including Sony `C0001.MP4` ↔ `C0001M01.XML`.
+- Manifest hit with destination still present → skip; destination exists with matching size and matching first/last 64 KB → skip and backfill manifest; otherwise append `_1`, `_2`, … to the whole group (prevents collisions between identical filenames and uncompressed RAW sizes from two bodies).
+- Scans everything under `DCIM` plus known media in other folders (such as `PRIVATE/M4ROOT/CLIP`); ignores `._*`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`.
+- Skips camera index/thumbnail files: Canon `DCIM/CANONMSC`, Sony `THMBNL`, `MEDIAPRO.XML`, `CUEUP.XML`.
+- Proxy files (DJI `.LRF`, GoPro / Insta360 `.LRV`, Sony `PRIVATE/M4ROOT/SUB`) are skipped by default and can be enabled in Settings.
+- Multiple cards are queued sequentially; if the destination is disconnected, all cards wait and resume in insertion order upon reconnection; clicking Retry re-queues all failed cards.
 
-## 数据位置
+## Data Locations
 
-| 内容 | 路径 |
-| --- | --- |
-| 配置 | `~/Library/Application Support/app.offload.desktop/settings.json` |
-| 增量记录 | `~/Library/Application Support/Offload/manifest.db` |
+| Data | macOS | Windows |
+| --- | --- | --- |
+| Settings | `~/Library/Application Support/app.offload.desktop/settings.json` | `%APPDATA%\app.offload.desktop\settings.json` |
+| Incremental index | `~/Library/Application Support/Offload/manifest.db` | `%LOCALAPPDATA%\Offload\manifest.db` |
 
-## 权限与已知事项
+## Permissions & Known Notes
 
-- 首次读取存储卡时系统会请求「可移除宗卷」权限（`NSRemovableVolumesUsageDescription`）；开发阶段该权限归属终端 App，属正常现象
-- 建议在「图像捕捉」中把相机卡的“连接此设备时打开”设为“无”，避免「照片」App 抢卡
-- 弹出暂用 `diskutil eject`，被占用时按 1、2、4 秒退避重试，并在通知中写明占用进程
-- Windows 版只预留了 `VolumeWatcher` / `Ejector` 接口，尚未实现
+- **macOS**: On first card access, macOS prompts for **Removable Volumes** permission (`NSRemovableVolumesUsageDescription`, localized in `src-tauri/lproj/*.lproj/InfoPlist.strings`). During development, this permission attaches to your terminal app — that is expected. Set **Connecting this camera opens** to **No application** in **Image Capture** so the Photos app does not grab your card.
+- **Windows**: No removable-volume permission prompt is needed. In **Settings › Bluetooth & devices › AutoPlay**, set Removable drive and Memory card to **Take no action** to avoid Explorer pop-ups. Target drives are tracked by Volume GUID (`\\?\Volume{...}\`) + relative path so drive-letter changes (`E:\` → `F:\`) recover automatically.
+- **Ejection**: macOS uses `diskutil eject`; Windows uses `CM_Request_Device_EjectW` (with multi-slot card reader protection) and falls back to `FSCTL_LOCK_VOLUME` / `FSCTL_DISMOUNT_VOLUME` / `IOCTL_STORAGE_EJECT_MEDIA`. Both retry with 1 / 2 / 4-second backoff.

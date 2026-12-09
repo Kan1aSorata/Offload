@@ -20,7 +20,7 @@ use core_foundation_sys::url::CFURLRef;
 use core_foundation_sys::uuid::{CFUUIDCreateString, CFUUIDRef};
 use crossbeam_channel::Sender;
 
-use super::{EjectError, Ejector, VolumeEvent, VolumeWatcher};
+use super::{EjectError, Ejector, VolumeEvent, VolumeInfo, VolumeWatcher};
 
 type DASessionRef = *const c_void;
 type DADiskRef = *const c_void;
@@ -194,6 +194,127 @@ pub fn is_internal_bsd(bsd: &str) -> bool {
     .unwrap_or(false)
 }
 
+struct StatFs {
+    mount_on: String,
+    mount_from: String,
+    total: u64,
+    avail: u64,
+}
+
+fn statfs(path: &Path) -> Option<StatFs> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let (mount_on, mount_from) = unsafe {
+        (
+            CStr::from_ptr(st.f_mntonname.as_ptr()).to_string_lossy().into_owned(),
+            CStr::from_ptr(st.f_mntfromname.as_ptr()).to_string_lossy().into_owned(),
+        )
+    };
+    let bsize = st.f_bsize as u64;
+    Some(StatFs {
+        mount_on,
+        mount_from,
+        total: st.f_blocks as u64 * bsize,
+        avail: st.f_bavail as u64 * bsize,
+    })
+}
+
+/// 查询 `path` 所在卷的挂载点、容量和剩余空间（statfs）。
+pub fn volume_info(path: &Path) -> Option<VolumeInfo> {
+    let st = statfs(path)?;
+    let mount_point = PathBuf::from(&st.mount_on);
+    let name = if st.mount_on == "/" {
+        "Macintosh HD".to_string()
+    } else {
+        mount_point
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| st.mount_on.clone())
+    };
+    let bsd = st.mount_from.strip_prefix("/dev/").map(str::to_string);
+    let uuid = bsd.as_deref().and_then(volume_uuid_for_bsd);
+    Some(VolumeInfo {
+        is_card: mount_point.join("DCIM").is_dir(),
+        is_root: st.mount_on == "/",
+        mount_point,
+        name,
+        uuid,
+        bsd,
+        total_bytes: st.total,
+        free_bytes: st.avail,
+    })
+}
+
+/// 所有已挂载的外置卷（/Volumes 下，排除系统盘）。
+pub fn list_external_volumes() -> Vec<VolumeInfo> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/Volumes") else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Some(info) = volume_info(&p) {
+            // /Volumes/Macintosh HD 是指向 / 的链接
+            if info.is_root || info.mount_point != p {
+                continue;
+            }
+            // 内置设备上的卷（Recovery 等）不能当目标；内置卡槽里的卡除外
+            if !info.is_card && info.bsd.as_deref().is_some_and(is_internal_bsd) {
+                continue;
+            }
+            out.push(info);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// 目标路径所在卷当前剩余可用字节数。
+pub fn free_space(path: &Path) -> Option<u64> {
+    statfs(path).map(|s| s.avail)
+}
+
+pub fn is_system_root(path: &Path) -> bool {
+    path == Path::new("/")
+}
+
+pub fn is_external_mount(path: &Path) -> bool {
+    path.starts_with("/Volumes")
+}
+
+/// 以 F_NOCACHE 方式访问文件：读写绕过统一缓冲区，回读校验才真正读到磁盘。
+pub fn set_nocache(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 以 F_NOCACHE 绕过页缓存顺序读取整个文件并回调每一块数据。
+pub fn read_file_nocache(
+    path: &Path,
+    chunk_size: usize,
+    mut on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut f = std::fs::File::open(path)?;
+    let _ = set_nocache(&f);
+    let mut buf = vec![0u8; chunk_size];
+    loop {
+        let n = super::read_full(&mut f, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        on_chunk(&buf[..n])?;
+    }
+    Ok(())
+}
+
 /// MVP 用 `diskutil eject` 卸载整盘并弹出，失败时按 1、2、4 秒退避重试。
 pub struct MacEjector;
 
@@ -204,7 +325,7 @@ impl Ejector for MacEjector {
         } else {
             format!("/dev/{bsd}")
         };
-        let mut last = EjectError::Other("未知错误".into());
+        let mut last = EjectError::Other(String::new());
         for (i, wait) in [0u64, 1, 2, 4].into_iter().enumerate() {
             if i > 0 {
                 std::thread::sleep(Duration::from_secs(wait));

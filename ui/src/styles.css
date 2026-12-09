@@ -19,8 +19,8 @@
   --dgsoft: #f7e1de;
   --shp: 0 12px 32px rgba(20, 40, 46, 0.18);
 
-  --sans: -apple-system, "SF Pro Text", BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
-  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --sans: -apple-system, "SF Pro Text", BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Hiragino Sans", "Yu Gothic UI", "Hiragino Sans GB", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, Menlo, monospace;
   --r-sm: 6px;
   --r-md: 10px;
   --r-lg: 14px;
@@ -74,6 +74,11 @@ html[data-view="popover"],
 html[data-view="popover"] body {
   background: transparent;
   overflow: hidden;
+}
+
+/* Windows 上关闭了原生窗口阴影，用清晰细边框勾勒圆角弹窗轮廓 */
+html[data-platform="windows"][data-view="popover"] .panel {
+  border: 1px solid var(--hair);
 }
 
 button {
