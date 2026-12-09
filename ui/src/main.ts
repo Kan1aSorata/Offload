@@ -4,8 +4,8 @@ import Popover from "./Popover.svelte";
 import Settings from "./Settings.svelte";
 import Onboarding from "./Onboarding.svelte";
 
-// 三个窗口共用一个页面，按 hash 区分
-const route = location.hash.replace(/^#\/?/, "") || "popover";
+// 三个窗口共用一个页面，按 hash 区分（支持 #/settings?page=... 查询参数）
+const route = location.hash.replace(/^#\/?/, "").split("?")[0] || "popover";
 const views = { popover: Popover, settings: Settings, onboarding: Onboarding } as const;
 const View = views[route as keyof typeof views] ?? Popover;
 document.documentElement.dataset.view = route;

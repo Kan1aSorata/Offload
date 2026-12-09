@@ -11,6 +11,7 @@
     type AppInfo,
     type FolderLayout,
     type PopoverDensity,
+    type Snapshot,
   } from "./lib/api";
   import Switch from "./lib/Switch.svelte";
   import Segmented from "./lib/Segmented.svelte";
@@ -25,7 +26,11 @@
     { id: "about", label: "关于" },
   ];
 
-  let page = $state<Page>("backup");
+  const hashQuery = location.hash.split("?")[1] ?? "";
+  const initialPage = new URLSearchParams(hashQuery).get("page");
+  let page = $state<Page>(
+    initialPage && pages.some((p) => p.id === initialPage) ? (initialPage as Page) : "backup",
+  );
   let cfg = $state<Config | null>(null);
   let target = $state<TargetStatus | null>(null);
   let jobs = $state<JobRow[]>([]);
@@ -43,6 +48,7 @@
 
   onMount(() => {
     refresh();
+    let prevState = "";
     const subs = [
       on<Config>("settings-changed", (c) => {
         cfg = c;
@@ -50,12 +56,25 @@
       }),
       on("window-shown", refresh),
       on<string>("settings-page", (p) => selectPage(p as Page)),
-      on("backup-progress", () => {
-        // 目标盘插拔会改变连接状态
+      on("volumes-changed", () => {
+        // 外置盘插拔时刷新目标盘连接状态与可用空间
         api.targetStatus().then((t) => (target = t));
       }),
+      on<Snapshot>("backup-progress", (s) => {
+        // 仅状态切换时刷新，避免备份期间按 10 Hz 反复查盘
+        if (s.state !== prevState) {
+          prevState = s.state;
+          api.targetStatus().then((t) => (target = t));
+          if (page === "about" && (s.state === "done" || s.state === "failed" || s.state === "idle")) {
+            loadAbout();
+          }
+        }
+      }),
     ];
-    return () => subs.forEach((p) => p.then((u) => u()));
+    return () => {
+      clearTimeout(saveTimer);
+      subs.forEach((p) => p.then((u) => u()));
+    };
   });
 
   function selectPage(p: Page) {

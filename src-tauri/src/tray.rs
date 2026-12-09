@@ -87,6 +87,7 @@ pub fn hide_popover(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(POPOVER) {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
+            let _ = app.emit_to(POPOVER, "popover-hidden", ());
             if let Ok(mut g) = app.state::<AppState>().popover_hidden_at.lock() {
                 *g = Some(Instant::now());
             }

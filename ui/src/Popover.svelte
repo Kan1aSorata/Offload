@@ -21,11 +21,14 @@
   let cfg = $state<Config | null>(null);
   let target = $state<TargetStatus | null>(null);
   let lastJob = $state<JobRow | null>(null);
+  let visible = $state(!("__TAURI_INTERNALS__" in window));
+  let prevState = "";
   let panel: HTMLDivElement;
 
   async function refresh() {
     const [s, c, t, jobs] = await Promise.all([api.getState(), api.getSettings(), api.targetStatus(), api.recentJobs(1)]);
     snap = s;
+    prevState = s.state;
     cfg = c;
     target = t;
     lastJob = jobs[0] ?? null;
@@ -33,7 +36,14 @@
 
   onMount(() => {
     refresh();
-    let prevState = "";
+    let lastHeight = 0;
+    const syncHeight = () => {
+      const h = Math.ceil(panel.getBoundingClientRect().height);
+      if (h > 0 && h !== lastHeight) {
+        lastHeight = h;
+        api.fitPopover(h);
+      }
+    };
     const subs = [
       on<Snapshot>("backup-progress", (s) => {
         snap = s;
@@ -46,12 +56,21 @@
       }),
       on<Config>("settings-changed", (c) => {
         cfg = c;
+        if (visible) api.targetStatus().then((t) => (target = t));
+      }),
+      on("volumes-changed", () => {
         api.targetStatus().then((t) => (target = t));
       }),
-      on("popover-shown", refresh),
+      on("popover-shown", () => {
+        visible = true;
+        refresh().then(syncHeight);
+      }),
+      on("popover-hidden", () => {
+        visible = false;
+      }),
     ];
-    // 窗口高度跟随内容
-    const ro = new ResizeObserver(() => api.fitPopover(Math.ceil(panel.getBoundingClientRect().height)));
+    // 窗口高度跟随内容（缓存去重，避免重复调用 set_size）
+    const ro = new ResizeObserver(syncHeight);
     ro.observe(panel);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") api.hidePopover();
@@ -233,7 +252,7 @@
       </div>
     </div>
     <div class="hero">
-      <Ring indeterminate label="正在扫描" />
+      <Ring indeterminate={visible} label="正在扫描" />
       <div class="hero-text">
         <div class="h">正在读取文件列表…</div>
         <div class="small muted">读取拍摄日期、比对已备份的文件</div>
@@ -258,7 +277,7 @@
     </div>
 
     <div class="hero">
-      <Ring {pct} indeterminate={phase === "ejecting"} label="备份进度" />
+      <Ring {pct} indeterminate={visible && phase === "ejecting"} label="备份进度" />
       <div class="hero-text">
         {#if checking}
           <div class="h">{snap.file_stage === "syncing" ? "正在写入磁盘…" : `正在校验 ${filePct}%`}</div>
@@ -288,7 +307,7 @@
             {#if showFileBar}
               <div
                 class="file-bar"
-                class:indeterminate={snap.file_stage === "syncing"}
+                class:indeterminate={visible && snap.file_stage === "syncing"}
                 role="progressbar"
                 aria-label="{stageLabel}进度"
                 aria-valuemin="0"

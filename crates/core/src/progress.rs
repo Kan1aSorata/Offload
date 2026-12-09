@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -77,7 +77,7 @@ impl FailReason {
 }
 
 /// 发给前端的状态快照
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct Snapshot {
     pub state: JobState,
     pub paused: bool,
@@ -127,10 +127,17 @@ struct Inner {
     /// 暂停累计时长，不计入速度与用时
     paused_total: Duration,
     paused_at: Option<Instant>,
+    /// 每次状态变化递增，用于空闲时通过 Condvar 零唤醒等待
+    version: u64,
+    /// 外置卷插拔计数，用于通知可见窗口刷新目标盘状态
+    volumes_epoch: u64,
+    /// 进程退出时置位，唤醒并结束监听线程
+    stopped: bool,
 }
 
 pub struct Progress {
     inner: Mutex<Inner>,
+    changed: Condvar,
     paused: AtomicBool,
     cancel: AtomicBool,
 }
@@ -157,7 +164,11 @@ impl Progress {
                 samples: VecDeque::new(),
                 paused_total: Duration::ZERO,
                 paused_at: None,
+                version: 0,
+                volumes_epoch: 0,
+                stopped: false,
             }),
+            changed: Condvar::new(),
             paused: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
         }
@@ -168,11 +179,21 @@ impl Progress {
         f(&mut g)
     }
 
+    /// 修改状态并通知等待线程；写操作统一经此递增 version
+    fn mutate(&self, f: impl FnOnce(&mut Inner)) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut g);
+            g.version = g.version.wrapping_add(1);
+        }
+        self.changed.notify_all();
+    }
+
     /// 开始一个新任务，清空上一次的数据
     pub fn begin(&self, card_name: &str, capacity: u64, target_name: Option<String>) {
         self.cancel.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap = Snapshot {
                 state: JobState::Detected,
                 queued: i.snap.queued,
@@ -191,7 +212,7 @@ impl Progress {
     }
 
     pub fn set_state(&self, s: JobState) {
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap.state = s;
             if matches!(s, JobState::Done | JobState::Failed) {
                 i.finished = Some(Instant::now());
@@ -207,7 +228,7 @@ impl Progress {
     }
 
     pub fn set_plan(&self, files_total: u32, bytes_total: u64, skipped: u32, dest_dir: Option<PathBuf>) {
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap.files_total = files_total;
             i.snap.bytes_total = bytes_total;
             i.snap.files_skipped = skipped;
@@ -219,7 +240,7 @@ impl Progress {
     }
 
     pub fn set_current(&self, name: &str, size: u64) {
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap.current_file = Some(name.to_string());
             i.snap.file_stage = Some(FileStage::Copying);
             i.snap.file_bytes_done = 0;
@@ -229,7 +250,7 @@ impl Progress {
 
     /// 当前文件进入新阶段，阶段内进度清零
     pub fn set_stage(&self, stage: FileStage) {
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap.file_stage = Some(stage);
             i.snap.file_bytes_done = 0;
         });
@@ -237,12 +258,12 @@ impl Progress {
 
     /// 校验阶段回读了 n 字节，只推进文件内进度，不计入总进度
     pub fn add_stage(&self, n: usize) {
-        self.with(|i| i.snap.file_bytes_done += n as u64);
+        self.mutate(|i| i.snap.file_bytes_done += n as u64);
     }
 
     /// 写入了 n 字节
     pub fn add(&self, n: usize) {
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap.bytes_done += n as u64;
             i.snap.file_bytes_done += n as u64;
             let now = Instant::now();
@@ -255,15 +276,15 @@ impl Progress {
 
     /// 撤销一个失败文件已计入的字节（重试前调用）
     pub fn sub(&self, n: u64) {
-        self.with(|i| i.snap.bytes_done = i.snap.bytes_done.saturating_sub(n));
+        self.mutate(|i| i.snap.bytes_done = i.snap.bytes_done.saturating_sub(n));
     }
 
     pub fn file_done(&self) {
-        self.with(|i| i.snap.files_done += 1);
+        self.mutate(|i| i.snap.files_done += 1);
     }
 
     pub fn finish(&self, verified_ok: bool, ejected: bool, eject_error: Option<String>) {
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap.verified_ok = verified_ok;
             i.snap.ejected = ejected;
             i.snap.eject_error = eject_error;
@@ -271,7 +292,7 @@ impl Progress {
     }
 
     pub fn fail(&self, reason: FailReason) {
-        self.with(|i| {
+        self.mutate(|i| {
             i.snap.last_error = Some(reason.message());
             i.snap.fail = Some(reason);
         });
@@ -279,12 +300,12 @@ impl Progress {
     }
 
     pub fn set_queued(&self, n: u32) {
-        self.with(|i| i.snap.queued = n);
+        self.mutate(|i| i.snap.queued = n);
     }
 
     /// 回到空闲状态（用户点了「完成」）
     pub fn reset(&self) {
-        self.with(|i| {
+        self.mutate(|i| {
             let queued = i.snap.queued;
             i.snap = Snapshot { queued, ..Default::default() };
             i.started = None;
@@ -292,48 +313,83 @@ impl Progress {
         });
     }
 
+    /// 外置卷挂载/卸载变化：唤醒监听线程通知当前可见窗口
+    pub fn notify_volumes_changed(&self) {
+        self.mutate(|i| i.volumes_epoch = i.volumes_epoch.wrapping_add(1));
+    }
+
+    /// 进程退出前唤醒所有等待者
+    pub fn stop(&self) {
+        self.mutate(|i| i.stopped = true);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.with(|i| i.stopped)
+    }
+
+    fn build_snapshot(i: &Inner, paused: bool) -> Snapshot {
+        let mut s = i.snap.clone();
+        s.paused = paused;
+        let now = Instant::now();
+        let end = i.finished.unwrap_or(now);
+        let paused_extra = i.paused_at.map(|p| now.duration_since(p)).unwrap_or_default();
+        let elapsed = i
+            .started
+            .map(|st| end.duration_since(st).saturating_sub(i.paused_total + paused_extra))
+            .unwrap_or_default();
+        s.elapsed_secs = elapsed.as_secs();
+        if elapsed.as_secs_f64() > 0.5 {
+            s.avg_speed_bps = (s.bytes_done as f64 / elapsed.as_secs_f64()) as u64;
+        }
+        if s.state == JobState::Copying && !paused {
+            // 3 秒内没有新数据：速度归零
+            let fresh = i.samples.back().map(|(t, _)| now.duration_since(*t) < SPEED_WINDOW).unwrap_or(false);
+            if fresh && i.samples.len() >= 2 {
+                let (t0, b0) = i.samples[0];
+                let dt = now.duration_since(t0).as_secs_f64().max(0.25);
+                s.speed_bps = ((s.bytes_done - b0) as f64 / dt) as u64;
+            }
+            let rate = if s.speed_bps > 0 { s.speed_bps } else { s.avg_speed_bps };
+            s.eta_secs = s.bytes_total.saturating_sub(s.bytes_done).checked_div(rate);
+        }
+        s
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let paused = self.is_paused();
-        self.with(|i| {
-            let mut s = i.snap.clone();
-            s.paused = paused;
-            let now = Instant::now();
-            let end = i.finished.unwrap_or(now);
-            let paused_extra = i.paused_at.map(|p| now.duration_since(p)).unwrap_or_default();
-            let elapsed = i
-                .started
-                .map(|st| end.duration_since(st).saturating_sub(i.paused_total + paused_extra))
-                .unwrap_or_default();
-            s.elapsed_secs = elapsed.as_secs();
-            if elapsed.as_secs_f64() > 0.5 {
-                s.avg_speed_bps = (s.bytes_done as f64 / elapsed.as_secs_f64()) as u64;
-            }
-            if s.state == JobState::Copying && !paused {
-                // 3 秒内没有新数据：速度归零
-                let fresh = i.samples.back().map(|(t, _)| now.duration_since(*t) < SPEED_WINDOW).unwrap_or(false);
-                if fresh && i.samples.len() >= 2 {
-                    let (t0, b0) = i.samples[0];
-                    let dt = now.duration_since(t0).as_secs_f64().max(0.25);
-                    s.speed_bps = ((s.bytes_done - b0) as f64 / dt) as u64;
-                }
-                let rate = if s.speed_bps > 0 { s.speed_bps } else { s.avg_speed_bps };
-                s.eta_secs = s.bytes_total.saturating_sub(s.bytes_done).checked_div(rate);
-            }
-            s
-        })
+        self.with(|i| Self::build_snapshot(i, paused))
+    }
+
+    /// 读取快照及其状态版本号和卷变更序号
+    pub fn snapshot_versioned(&self) -> (u64, u64, Snapshot) {
+        let paused = self.is_paused();
+        self.with(|i| (i.version, i.volumes_epoch, Self::build_snapshot(i, paused)))
+    }
+
+    /// 阻塞等待状态版本号变化（空闲时零唤醒）；收到 `stop()` 时返回 None
+    pub fn wait_change(&self, since_version: u64) -> Option<(u64, u64, Snapshot)> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while g.version == since_version && !g.stopped {
+            g = self.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        if g.stopped {
+            return None;
+        }
+        let paused = self.is_paused();
+        Some((g.version, g.volumes_epoch, Self::build_snapshot(&g, paused)))
     }
 
     // —— 暂停与取消 ——
 
     pub fn pause(&self) {
         if !self.paused.swap(true, Ordering::SeqCst) {
-            self.with(|i| i.paused_at = Some(Instant::now()));
+            self.mutate(|i| i.paused_at = Some(Instant::now()));
         }
     }
 
     pub fn resume(&self) {
         if self.paused.swap(false, Ordering::SeqCst) {
-            self.with(|i| {
+            self.mutate(|i| {
                 if let Some(p) = i.paused_at.take() {
                     i.paused_total += p.elapsed();
                 }
@@ -348,6 +404,7 @@ impl Progress {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.mutate(|_| {});
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -435,5 +492,26 @@ mod tests {
         p.pause();
         p.cancel();
         assert!(p.checkpoint().is_err());
+    }
+
+    #[test]
+    fn wait_change_wakes_on_state_volume_and_stop() {
+        use std::sync::Arc;
+        let p = Arc::new(Progress::new());
+        let (v0, e0, _) = p.snapshot_versioned();
+
+        let p2 = p.clone();
+        let t = std::thread::spawn(move || p2.wait_change(v0));
+        std::thread::sleep(Duration::from_millis(20));
+        p.notify_volumes_changed();
+        let (v1, e1, _) = t.join().unwrap().unwrap();
+        assert!(v1 > v0);
+        assert_eq!(e1, e0 + 1);
+
+        let p3 = p.clone();
+        let t2 = std::thread::spawn(move || p3.wait_change(v1));
+        std::thread::sleep(Duration::from_millis(20));
+        p.stop();
+        assert!(t2.join().unwrap().is_none());
     }
 }

@@ -34,9 +34,10 @@ impl Service {
         {
             let config = config.clone();
             let cmd_tx = cmd_tx.clone();
+            let progress = progress.clone();
             std::thread::Builder::new()
                 .name("card-detector".into())
-                .spawn(move || crate::detector::run(vol_rx, config, cmd_tx))?;
+                .spawn(move || crate::detector::run(vol_rx, config, cmd_tx, progress))?;
         }
         PlatformWatcher.spawn(vol_tx)?;
 
@@ -79,10 +80,15 @@ impl Service {
     /// 退出前调用：中止当前拷贝，只留下会被下次清理的 .offload-part
     pub fn shutdown(&self) {
         self.progress.cancel();
+        self.progress.stop();
         let _ = self.cmd.send(Command::Shutdown);
     }
 
+    pub fn manifest_path(&self) -> PathBuf {
+        self.manifest_path.clone()
+    }
+
     pub fn recent_jobs(&self, limit: u32) -> Vec<JobRow> {
-        Manifest::open(&self.manifest_path).and_then(|m| m.recent_jobs(limit)).unwrap_or_default()
+        Manifest::open_readonly(&self.manifest_path).and_then(|m| m.recent_jobs(limit)).unwrap_or_default()
     }
 }

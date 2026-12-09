@@ -14,6 +14,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::config::Config;
 use crate::job::{Command, Job};
 use crate::platform::VolumeEvent;
+use crate::progress::Progress;
 
 /// 等 Spotlight 和文件系统稳定
 pub const SETTLE: Duration = Duration::from_millis(1500);
@@ -63,8 +64,8 @@ pub fn is_card(path: &Path) -> bool {
     path.exists() && path.join("DCIM").is_dir()
 }
 
-/// 消费卷事件，把相机卡变成 Job 交给 runner
-pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Command>) {
+/// 消费卷事件，把相机卡变成 Job 交给 runner，同时在卷变化时通知进度监听器
+pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Command>, progress: Arc<Progress>) {
     // 同一个 BSD 名在稳定期内只处理一次（Appeared 与 DescriptionChanged 会各来一次）
     let pending: Arc<Mutex<HashSet<String>>> = Arc::default();
     for ev in rx {
@@ -73,6 +74,7 @@ pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Comm
                 let kind = classify(uuid.as_deref(), &path, &cfg.read().unwrap_or_else(|e| e.into_inner()));
                 if path.starts_with("/Volumes") {
                     tracing::info!(%bsd, ?uuid, path = %path.display(), ?kind, "volume mounted");
+                    progress.notify_volumes_changed();
                 } else {
                     tracing::debug!(%bsd, ?uuid, path = %path.display(), ?kind, "volume mounted");
                 }
@@ -101,6 +103,7 @@ pub fn run(rx: Receiver<VolumeEvent>, cfg: Arc<RwLock<Config>>, cmd: Sender<Comm
                 }
             }
             VolumeEvent::Unmounted { bsd, .. } => {
+                progress.notify_volumes_changed();
                 let _ = cmd.send(Command::CardRemoved { bsd });
             }
         }

@@ -7,7 +7,7 @@ mod tray;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use offload_core::{manifest, JobState, Notice, Service};
+use offload_core::{manifest, Notice, Service, Snapshot};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
@@ -122,33 +122,62 @@ fn spawn_notice_forwarder(app: tauri::AppHandle, rx: crossbeam_channel::Receiver
         .expect("spawn notices thread");
 }
 
-/// 以 10 Hz 采样进度：有变化才推给前端，并更新托盘标题
+/// 只向当前存在且可见的窗口发事件，避免在后台唤醒隐藏的 WebView
+fn emit_visible<S: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: &S) {
+    for label in [POPOVER, SETTINGS, ONBOARDING] {
+        if let Some(w) = app.get_webview_window(label) {
+            if w.is_visible().unwrap_or(false) {
+                let _ = app.emit_to(label, event, payload);
+            }
+        }
+    }
+}
+
+/// 事件驱动的进度与托盘更新：活跃备份时 10 Hz 采样，空闲/暂停/等待时零唤醒阻塞
 fn spawn_progress_pump(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("progress-pump".into())
         .spawn(move || {
-            let mut last_json = String::new();
+            let progress = app.state::<AppState>().service.progress.clone();
+            let mut last_snap: Option<Snapshot> = None;
+            let mut last_vol_epoch: Option<u64> = None;
             let mut last_title: Option<String> = None;
             let mut last_status = String::new();
+            let (mut ver, mut vol_epoch, mut snap) = progress.snapshot_versioned();
+
             loop {
-                let snap = app.state::<AppState>().service.snapshot();
-                let json = serde_json::to_string(&snap).unwrap_or_default();
-                if json != last_json {
-                    let _ = app.emit("backup-progress", &snap);
-                    last_json = json;
+                if last_snap.as_ref() != Some(&snap) {
+                    emit_visible(&app, "backup-progress", &snap);
+                    let title = tray::title_for(&snap);
+                    if title != last_title {
+                        tray::set_title(&app, title.as_deref());
+                        last_title = title;
+                    }
+                    let status = tray::status_text(&snap);
+                    if status != last_status {
+                        tray::set_status(&app, &status);
+                        last_status = status;
+                    }
+                    last_snap = Some(snap.clone());
                 }
-                let title = tray::title_for(&snap);
-                if title != last_title {
-                    tray::set_title(&app, title.as_deref());
-                    last_title = title;
+
+                if last_vol_epoch.is_some_and(|prev| prev != vol_epoch) {
+                    emit_visible(&app, "volumes-changed", &());
                 }
-                let status = tray::status_text(&snap);
-                if status != last_status {
-                    tray::set_status(&app, &status);
-                    last_status = status;
+                last_vol_epoch = Some(vol_epoch);
+
+                if snap.state.is_active() && !snap.paused {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if progress.is_stopped() {
+                        break;
+                    }
+                    (ver, vol_epoch, snap) = progress.snapshot_versioned();
+                } else {
+                    let Some(next) = progress.wait_change(ver) else {
+                        break;
+                    };
+                    (ver, vol_epoch, snap) = next;
                 }
-                let active = snap.state.is_active() || snap.state == JobState::WaitingForTarget;
-                std::thread::sleep(Duration::from_millis(if active { 100 } else { 500 }));
             }
         })
         .expect("spawn progress thread");
@@ -162,16 +191,5 @@ fn wire_windows(app: &tauri::AppHandle) {
                 tray::hide_popover(&handle);
             }
         });
-    }
-    for label in [SETTINGS, ONBOARDING] {
-        if let Some(w) = app.get_webview_window(label) {
-            let win = w.clone();
-            w.on_window_event(move |e| {
-                if let WindowEvent::CloseRequested { api, .. } = e {
-                    api.prevent_close();
-                    let _ = win.hide();
-                }
-            });
-        }
     }
 }

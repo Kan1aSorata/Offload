@@ -6,7 +6,7 @@ use offload_core::manifest::{self, JobRow};
 use offload_core::platform::{self, VolumeInfo};
 use offload_core::{Command, Config, Snapshot};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -62,31 +62,42 @@ pub struct TargetStatus {
 }
 
 #[tauri::command]
-pub fn target_status(state: State<AppState>) -> TargetStatus {
+pub async fn target_status(state: State<'_, AppState>) -> CmdResult<TargetStatus> {
     let cfg = state.service.config();
-    let connected = cfg.target_connected();
-    let info = if connected { cfg.target_path.as_deref().and_then(platform::volume_info_nearest) } else { None };
-    TargetStatus {
-        configured: cfg.target_path.is_some(),
-        connected,
-        name: cfg.target_name(),
-        path: cfg.target_path.clone(),
-        free_bytes: info.as_ref().map(|i| i.free_bytes),
-        total_bytes: info.as_ref().map(|i| i.total_bytes),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = cfg.target_volume();
+        TargetStatus {
+            configured: cfg.target_path.is_some(),
+            connected: info.is_some(),
+            name: cfg.target_name(),
+            path: cfg.target_path.clone(),
+            free_bytes: info.as_ref().map(|i| i.free_bytes),
+            total_bytes: info.as_ref().map(|i| i.total_bytes),
+        }
+    })
+    .await
+    .map_err(err)
 }
 
 /// 可作为备份目标的外置卷（排除相机卡）
 #[tauri::command]
-pub fn list_volumes() -> Vec<VolumeInfo> {
-    platform::list_external_volumes().into_iter().filter(|v| !v.is_card).collect()
+pub async fn list_volumes() -> CmdResult<Vec<VolumeInfo>> {
+    tauri::async_runtime::spawn_blocking(|| {
+        platform::list_external_volumes().into_iter().filter(|v| !v.is_card).collect()
+    })
+    .await
+    .map_err(err)
 }
 
 /// 把目标设为某个目录，并记下所在卷的 UUID
-fn with_target(mut cfg: Config, path: PathBuf) -> Config {
-    cfg.target_volume_uuid = platform::volume_info_nearest(&path).and_then(|v| v.uuid);
+async fn with_target(mut cfg: Config, path: PathBuf) -> CmdResult<Config> {
+    let p = path.clone();
+    let uuid = tauri::async_runtime::spawn_blocking(move || platform::volume_info_nearest(&p).and_then(|v| v.uuid))
+        .await
+        .map_err(err)?;
+    cfg.target_volume_uuid = uuid;
     cfg.target_path = Some(path);
-    cfg
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -102,14 +113,16 @@ pub async fn pick_target_folder(app: AppHandle, state: State<'_, AppState>) -> C
         return Ok(None);
     };
     let path = picked.into_path().map_err(err)?;
-    apply_config(&app, &state, with_target(cfg, path)).map(Some)
+    let cfg = with_target(cfg, path).await?;
+    apply_config(&app, &state, cfg).map(Some)
 }
 
 /// 选择一块外置盘作为目标：备份到 `<卷>/Cards`
 #[tauri::command]
-pub fn use_volume(app: AppHandle, state: State<AppState>, mount: String) -> CmdResult<Config> {
+pub async fn use_volume(app: AppHandle, state: State<'_, AppState>, mount: String) -> CmdResult<Config> {
     let path = Path::new(&mount).join("Cards");
-    apply_config(&app, &state, with_target(state.service.config(), path))
+    let cfg = with_target(state.service.config(), path).await?;
+    apply_config(&app, &state, cfg)
 }
 
 #[tauri::command]
@@ -157,23 +170,60 @@ pub fn open_backup_dir(app: AppHandle) {
     open_target_dir(&app);
 }
 
-pub fn show_window(app: &AppHandle, label: &str) {
+/// 按需创建或唤起窗口：设置与引导窗口关闭即销毁，常驻时不占用 WebView 进程
+fn open_or_create_window(app: &AppHandle, label: &str, page: Option<&str>) {
     if let Some(w) = app.get_webview_window(label) {
-        let _ = w.center();
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
         let _ = app.emit_to(label, "window-shown", ());
+        if let Some(p) = page {
+            let _ = app.emit_to(label, "settings-page", p);
+        }
+        return;
     }
+    let built = match label {
+        SETTINGS => {
+            let url = match page {
+                Some(p) => format!("index.html#/settings?page={p}"),
+                None => "index.html#/settings".into(),
+            };
+            WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App(url.into()))
+                .title("设置 · Settings")
+                .inner_size(680.0, 520.0)
+                .min_inner_size(600.0, 440.0)
+                .resizable(true)
+                .center()
+                .visible(true)
+                .build()
+        }
+        ONBOARDING => WebviewWindowBuilder::new(app, ONBOARDING, WebviewUrl::App("index.html#/onboarding".into()))
+            .title("欢迎使用 Offload")
+            .inner_size(480.0, 470.0)
+            .resizable(false)
+            .minimizable(false)
+            .maximizable(false)
+            .center()
+            .visible(true)
+            .build(),
+        _ => return,
+    };
+    match built {
+        Ok(w) => {
+            let _ = w.set_focus();
+        }
+        Err(e) => tracing::warn!(label, error = %e, "create window failed"),
+    }
+}
+
+pub fn show_window(app: &AppHandle, label: &str) {
+    open_or_create_window(app, label, None);
 }
 
 #[tauri::command]
 pub fn open_settings(app: AppHandle, page: Option<String>) {
     tray::hide_popover(&app);
-    show_window(&app, SETTINGS);
-    if let Some(p) = page {
-        let _ = app.emit_to(SETTINGS, "settings-page", p);
-    }
+    open_or_create_window(&app, SETTINGS, page.as_deref());
 }
 
 #[tauri::command]
@@ -181,27 +231,37 @@ pub fn show_onboarding(app: AppHandle) {
     show_window(&app, ONBOARDING);
 }
 
-/// 引导最后一步：保存并尝试访问目标（触发「可移除宗卷」权限弹窗）
+/// 引导最后一步：保存并尝试访问目标（触发「可移除宗卷」权限弹窗），随后关闭引导窗口释放资源
 #[tauri::command]
-pub fn complete_onboarding(app: AppHandle, state: State<AppState>) -> CmdResult<Config> {
+pub async fn complete_onboarding(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Config> {
     let mut cfg = state.service.config();
     cfg.onboarded = true;
-    if let Some(p) = &cfg.target_path {
-        let _ = std::fs::create_dir_all(p);
-        let _ = std::fs::read_dir(p);
-    }
-    let _ = std::fs::read_dir("/Volumes").map(|rd| rd.flatten().for_each(|e| drop(std::fs::read_dir(e.path()))));
+    let target = cfg.target_path.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(p) = &target {
+            let _ = std::fs::create_dir_all(p);
+            let _ = std::fs::read_dir(p);
+        }
+        let _ = std::fs::read_dir("/Volumes").map(|rd| rd.flatten().for_each(|e| drop(std::fs::read_dir(e.path()))));
+    })
+    .await;
     let cfg = apply_config(&app, &state, cfg)?;
     if let Some(w) = app.get_webview_window(ONBOARDING) {
-        let _ = w.hide();
+        let _ = w.close();
     }
     tray::show_popover(&app);
     Ok(cfg)
 }
 
 #[tauri::command]
-pub fn recent_jobs(state: State<AppState>, limit: Option<u32>) -> Vec<JobRow> {
-    state.service.recent_jobs(limit.unwrap_or(20))
+pub async fn recent_jobs(state: State<'_, AppState>, limit: Option<u32>) -> CmdResult<Vec<JobRow>> {
+    let path = state.service.manifest_path();
+    let lim = limit.unwrap_or(20);
+    tauri::async_runtime::spawn_blocking(move || {
+        manifest::Manifest::open_readonly(&path).and_then(|m| m.recent_jobs(lim)).unwrap_or_default()
+    })
+    .await
+    .map_err(err)
 }
 
 /// 弹窗高度跟随内容
@@ -227,10 +287,16 @@ pub struct AppInfo {
 }
 
 #[tauri::command]
-pub fn app_info(app: AppHandle) -> AppInfo {
-    let manifest_path = manifest::default_path();
-    let files_recorded = manifest::Manifest::open(&manifest_path).and_then(|m| m.file_count()).unwrap_or(0);
-    AppInfo { version: app.package_info().version.to_string(), manifest_path, files_recorded }
+pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> CmdResult<AppInfo> {
+    let version = app.package_info().version.to_string();
+    let manifest_path = state.service.manifest_path();
+    let path_for_query = manifest_path.clone();
+    let files_recorded = tauri::async_runtime::spawn_blocking(move || {
+        manifest::Manifest::open_readonly(&path_for_query).and_then(|m| m.file_count()).unwrap_or(0)
+    })
+    .await
+    .map_err(err)?;
+    Ok(AppInfo { version, manifest_path, files_recorded })
 }
 
 #[tauri::command]

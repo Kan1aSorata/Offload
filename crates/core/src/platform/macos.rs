@@ -96,10 +96,9 @@ unsafe fn describe(disk: DADiskRef) -> Option<DiskDesc> {
     Some(DiskDesc { bsd, uuid, path, name, size })
 }
 
-fn send_for(disk: DADiskRef, ctx: *mut c_void, gone: bool) {
+fn send_desc(d: DiskDesc, ctx: *mut c_void, gone: bool) {
     // 规则：回调里不做任何文件 I/O，否则会阻塞系统的磁盘仲裁
     let tx = unsafe { &*(ctx as *const Sender<VolumeEvent>) };
-    let Some(d) = (unsafe { describe(disk) }) else { return };
     let ev = match (gone, d.path) {
         (false, Some(path)) => VolumeEvent::Mounted { bsd: d.bsd, uuid: d.uuid, path, name: d.name, size: d.size },
         _ => VolumeEvent::Unmounted { bsd: d.bsd, uuid: d.uuid },
@@ -107,11 +106,16 @@ fn send_for(disk: DADiskRef, ctx: *mut c_void, gone: bool) {
     let _ = tx.send(ev);
 }
 
+fn send_for(disk: DADiskRef, ctx: *mut c_void, gone: bool) {
+    let Some(d) = (unsafe { describe(disk) }) else { return };
+    send_desc(d, ctx, gone);
+}
+
 extern "C" fn on_disk(disk: DADiskRef, ctx: *mut c_void) {
     // DiskAppeared 可能早于挂载触发，此时没有 VolumePath，等 DescriptionChanged 再发
     let Some(d) = (unsafe { describe(disk) }) else { return };
     if d.path.is_some() {
-        send_for(disk, ctx, false);
+        send_desc(d, ctx, false);
     }
 }
 

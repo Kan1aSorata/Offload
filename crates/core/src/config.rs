@@ -115,15 +115,21 @@ impl Config {
         })
     }
 
-    /// 目标盘当前是否已连接：路径存在，且（若记录了 UUID）所在卷的 UUID 一致。
-    pub fn target_connected(&self) -> bool {
-        let Some(p) = &self.target_path else { return false };
-        let Some(v) = crate::platform::volume_info_nearest(p) else { return false };
-        match &self.target_volume_uuid {
+    /// 若目标盘已连接，返回其所在卷信息（只做一次卷查询）。
+    pub fn target_volume(&self) -> Option<crate::platform::VolumeInfo> {
+        let p = self.target_path.as_ref()?;
+        let v = crate::platform::volume_info_nearest(p)?;
+        let matched = match &self.target_volume_uuid {
             Some(uuid) => v.uuid.as_deref() == Some(uuid.as_str()),
             // 没记录 UUID：路径存在即可；不存在时要求其所在卷不是系统盘（外置盘未挂载时 /Volumes/X 会落到 /）
             None => p.exists() || !v.is_root,
-        }
+        };
+        matched.then_some(v)
+    }
+
+    /// 目标盘当前是否已连接：路径存在，且（若记录了 UUID）所在卷的 UUID 一致。
+    pub fn target_connected(&self) -> bool {
+        self.target_volume().is_some()
     }
 
     /// 目标所在卷的显示名，如 "Photos SSD"

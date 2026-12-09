@@ -3,9 +3,10 @@
 //! 默认位于 `~/Library/Application Support/Offload/manifest.db`。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 use crate::progress::unix_now;
@@ -119,11 +120,22 @@ impl Manifest {
         Self::init(conn)
     }
 
+    /// 以只读方式打开已有数据库：不写 PRAGMA、不建表、不做列迁移，用于 UI 频繁查询
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.busy_timeout(Duration::from_millis(500));
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        let _ = conn.busy_timeout(Duration::from_millis(2000));
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
@@ -302,5 +314,19 @@ mod tests {
         assert_eq!(j.status, "done");
         assert_eq!(j.copied, 3);
         assert_eq!(j.card_name.as_deref(), Some("EOS_R5"));
+    }
+
+    #[test]
+    fn readonly_reads_existing_manifest() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("manifest.db");
+        {
+            let m = Manifest::open(&path).unwrap();
+            let id = m.job_start("U", "EOS_R5").unwrap();
+            m.job_finish(id, "done", 2, 0, 100, None, None).unwrap();
+        }
+        let ro = Manifest::open_readonly(&path).unwrap();
+        assert_eq!(ro.recent_jobs(5).unwrap().len(), 1);
+        assert_eq!(ro.file_count().unwrap(), 0);
     }
 }

@@ -30,15 +30,18 @@
 
   onMount(() => {
     loadVolumes();
-    // 引导期间插拔 SSD 时刷新列表
-    const timer = setInterval(() => step === 2 && loadVolumes(), 2000);
-    const sub = on("window-shown", () => {
-      step = 1;
-      loadVolumes();
-    });
+    // 引导期间由系统磁盘事件驱动刷新，无需后台定时器轮询
+    const subs = [
+      on("volumes-changed", () => {
+        if (step === 2) loadVolumes();
+      }),
+      on("window-shown", () => {
+        step = 1;
+        loadVolumes();
+      }),
+    ];
     return () => {
-      clearInterval(timer);
-      sub.then((u) => u());
+      subs.forEach((p) => p.then((u) => u()));
     };
   });
 
