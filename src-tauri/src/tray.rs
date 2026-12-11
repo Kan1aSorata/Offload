@@ -74,6 +74,7 @@ pub fn create(app: &AppHandle, locale: Locale) -> tauri::Result<()> {
     #[cfg(not(target_os = "macos"))]
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
 
+    #[allow(unused_mut)]
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip(tooltip_for(&initial_status))

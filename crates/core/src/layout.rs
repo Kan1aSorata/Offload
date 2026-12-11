@@ -227,7 +227,7 @@ mod tests {
     fn render(t: &str) -> String {
         let v = Vars { date: NaiveDate::from_ymd_opt(2026, 10, 20).unwrap(), camera: "Canon EOS R5", card: "EOS_DIGITAL" };
         let p = FolderTemplate::parse(t).unwrap().render(Path::new("/r"), &v);
-        p.strip_prefix("/r").unwrap().to_string_lossy().into_owned()
+        p.strip_prefix("/r").unwrap().to_string_lossy().replace('\\', "/")
     }
 
     #[test]

@@ -510,7 +510,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let input = PlanInput { card_root: d.path(), card_id: "U", card_name: "EOS", target_root: t.path(), layout: &FolderTemplate::default(), manifest: &m, include_proxies: false, locale: Locale::Zh };
         let p = plan_with(&input, &mut no_exif).unwrap();
-        let dst = |rel: &str| p.tasks.iter().find(|t| t.rel_path == rel).unwrap().dst.strip_prefix(t.path()).unwrap().to_string_lossy().into_owned();
+        let dst = |rel: &str| p.tasks.iter().find(|t| t.rel_path == rel).unwrap().dst.strip_prefix(t.path()).unwrap().to_string_lossy().replace('\\', "/");
         // 附属文件跟随主文件的日期
         assert_eq!(dst("PRIVATE/M4ROOT/CLIP/C0001M01.XML"), "2026/10/19/C0001M01.XML");
         assert_eq!(dst("DCIM/100CANON/IMG_0001.XMP"), "2026/10/20/IMG_0001.XMP");
@@ -545,7 +545,7 @@ mod tests {
             model: p.extension().is_some_and(|e| e == "CR3").then(|| "Canon EOS R5".into()),
         };
         let p = plan_with(&input, &mut fake).unwrap();
-        let dst = |rel: &str| p.tasks.iter().find(|t| t.rel_path == rel).unwrap().dst.strip_prefix(t.path()).unwrap().to_string_lossy().into_owned();
+        let dst = |rel: &str| p.tasks.iter().find(|t| t.rel_path == rel).unwrap().dst.strip_prefix(t.path()).unwrap().to_string_lossy().replace('\\', "/");
         assert_eq!(dst("DCIM/100CANON/IMG_0001.CR3"), "2025/01/02/Canon EOS R5/IMG_0001.CR3");
         assert_eq!(dst("DCIM/100CANON/IMG_0001.XMP"), "2025/01/02/Canon EOS R5/IMG_0001.XMP");
         // 视频没有 EXIF：按 mtime 取日期，型号用这张卡上最常见的
