@@ -1,8 +1,8 @@
-# 推送 v* 标签（如 v0.3.0）时：
-# - macOS：编译通用版（Apple Silicon + Intel）、签名、公证，产出 Offload.dmg
-# - Windows：编译 x64 NSIS 安装包，使用 Azure Trusted Signing 签名，产出 Offload-Setup.exe
-# - 统一发布到 GitHub Releases。
-# 需要的仓库 Secrets 见 docs/DEVELOPMENT.md 的「自动发布」一节。
+# Triggered when pushing a v* tag (e.g. v0.3.0):
+# - macOS: builds Universal binary (Apple Silicon + Intel), signs & notarizes Offload.dmg
+# - Windows: builds x64 NSIS installer, signs via SignPath Foundation (when configured), produces Offload-Setup.exe
+# - Publishes both installers to GitHub Releases.
+# Required repository Secrets/Variables are documented in docs/DEVELOPMENT.md.
 name: Release
 
 on:
@@ -11,25 +11,26 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   verify-tag:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 检查标签与版本号一致
+      - name: Verify tag matches version
         run: |
           tag="${GITHUB_REF_NAME#v}"
           ver=$(jq -r .version src-tauri/tauri.conf.json)
           if [[ "$tag" != "$ver" ]]; then
-            echo "::error::标签 $GITHUB_REF_NAME 与 tauri.conf.json 里的版本 $ver 不一致，请先改版本号再打标签"
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $ver in src-tauri/tauri.conf.json"
             exit 1
           fi
 
   build-macos:
     needs: verify-tag
     runs-on: macos-latest
-    # 团队首次公证可能超过一小时
+    # First notarization for a team can exceed one hour
     timeout-minutes: 300
     env:
       APPLE_SIGNING_IDENTITY: "Developer ID Application: FENGYU HE (6HBNF3C945)"
@@ -51,10 +52,10 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - name: 测试
+      - name: Run tests
         run: cargo test --workspace --locked
 
-      - name: 导入签名证书
+      - name: Import signing certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -71,17 +72,17 @@ jobs:
           rm "$RUNNER_TEMP/cert.p12"
           security find-identity -v -p codesigning "$keychain"
 
-      - name: 编译并签名 Offload.app（通用版）
+      - name: Build and sign Universal Offload.app
         run: pnpm tauri build --target universal-apple-darwin --bundles app
 
-      - name: 写入公证密钥（放在编译之后，避免 Tauri 读到不完整的公证配置）
+      - name: Write notarization key
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
         run: |
           printf '%s' "$APPLE_API_KEY" > "$RUNNER_TEMP/AuthKey.p8"
           echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
 
-      - name: 公证 Offload.app
+      - name: Notarize Offload.app
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
@@ -89,7 +90,7 @@ jobs:
           ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/Offload-app.zip"
           scripts/notarize.sh "$RUNNER_TEMP/Offload-app.zip" "$APP"
 
-      - name: 制作、签名并公证 Offload.dmg
+      - name: Create, sign, and notarize Offload.dmg
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
@@ -108,7 +109,7 @@ jobs:
           path: Offload.dmg
           if-no-files-found: error
 
-      - name: 清理
+      - name: Cleanup
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8"
@@ -117,6 +118,7 @@ jobs:
   build-windows:
     needs: verify-tag
     runs-on: windows-latest
+    # Allow time for manual SignPath approval (up to 30 min wait) + Rust build
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -135,102 +137,86 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - name: 测试
+      - name: Run tests
         run: cargo test --workspace --locked
 
-      - name: 准备 Azure Trusted Signing 客户端
+      - name: Check SignPath configuration
         shell: pwsh
         env:
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
         run: |
-          $hasAny = @(
-            $env:AZURE_TENANT_ID, $env:AZURE_CLIENT_ID, $env:AZURE_CLIENT_SECRET,
-            $env:AZURE_SIGNING_ENDPOINT, $env:AZURE_SIGNING_ACCOUNT, $env:AZURE_SIGNING_PROFILE
-          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          $hasToken = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)
+          $hasOrg = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)
 
-          if ($hasAny.Count -eq 0) {
-            Write-Host "::warning::未配置 Azure Trusted Signing Secrets，本次将构建未签名的 Windows 安装包"
+          if (-not $hasToken -and -not $hasOrg) {
+            Write-Host "::warning::SignPath is not configured; building an unsigned Offload-Setup.exe"
             "WIN_SIGN_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             exit 0
           }
-          if ($hasAny.Count -lt 6) {
-            Write-Host "::error::Azure Trusted Signing Secrets 配置不完整（需要全部 6 个），中止发布以避免发出未签名包"
+          if (-not ($hasToken -and $hasOrg)) {
+            Write-Host "::error::Incomplete SignPath configuration (both SIGNPATH_API_TOKEN and SIGNPATH_ORGANIZATION_ID are required)"
             exit 1
           }
 
-          $pkgDir = Join-Path $env:RUNNER_TEMP "trusted-signing"
-          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-
-          # 下载微软官方 Microsoft.Trusted.Signing.Client NuGet 包并提取 x64 Dlib
-          $index = Invoke-RestMethod -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/index.json"
-          $ver = $index.versions | Where-Object { $_ -notmatch "-" } | Select-Object -Last 1
-          if (-not $ver) { $ver = $index.versions | Select-Object -Last 1 }
-          Write-Host "下载 Microsoft.Trusted.Signing.Client $ver"
-          $nupkg = Join-Path $pkgDir "client.zip"
-          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/$ver/microsoft.trusted.signing.client.$ver.nupkg" -OutFile $nupkg
-          Expand-Archive -Path $nupkg -DestinationPath $pkgDir -Force
-
-          $dlib = Get-ChildItem -Path $pkgDir -Filter "Azure.CodeSigning.Dlib.dll" -Recurse |
-            Where-Object { $_.FullName -match "\\x64\\Azure\.CodeSigning\.Dlib\.dll$" } |
-            Select-Object -First 1
-          if (-not $dlib) {
-            throw "在 Microsoft.Trusted.Signing.Client 中未找到 x64 Azure.CodeSigning.Dlib.dll"
-          }
-
-          # 生成 Tauri 签名覆盖配置，使 Tauri 自动签 Offload.exe、卸载程序与最终安装包
-          $signCfg = @{
-            bundle = @{
-              windows = @{
-                signCommand = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/sign-windows.ps1 %1"
-              }
-            }
-          } | ConvertTo-Json -Depth 4
-          $signCfgPath = Join-Path $env:RUNNER_TEMP "tauri-sign.json"
-          [System.IO.File]::WriteAllText($signCfgPath, $signCfg, [System.Text.UTF8Encoding]::new($false))
-
           "WIN_SIGN_ENABLED=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "AZURE_SIGNING_DLIB=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "WIN_SIGN_CONFIG=$signCfgPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: 编译并打包 Offload-Setup.exe（NSIS）
+      - name: Build Offload-Setup.exe (NSIS)
         shell: pwsh
-        env:
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
         run: |
-          if ($env:WIN_SIGN_ENABLED -eq "true") {
-            pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config $env:WIN_SIGN_CONFIG
-          } else {
-            pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
-          }
+          pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $exe = Get-ChildItem -Path "target/x86_64-pc-windows-msvc/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $exe) {
-            throw "未找到生成的 NSIS 安装包"
+            throw "NSIS installer not found"
           }
           Copy-Item -LiteralPath $exe.FullName -Destination "Offload-Setup.exe" -Force
 
-          if ($env:WIN_SIGN_ENABLED -eq "true") {
-            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
-              Sort-Object FullName -Descending |
-              Select-Object -First 1
-            if ($signtool) {
-              & $signtool.FullName verify /pa /v "Offload-Setup.exe"
-              if ($LASTEXITCODE -ne 0) {
-                throw "Offload-Setup.exe 签名校验失败"
-              }
-            }
+      - name: Upload unsigned installer for SignPath
+        id: upload-unsigned-windows
+        if: env.WIN_SIGN_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned
+          path: Offload-Setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign Offload-Setup.exe via SignPath
+        if: env.WIN_SIGN_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'offload' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-windows
+
+      - name: Verify SignPath signature
+        if: env.WIN_SIGN_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "signed-windows" -Filter "*.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) {
+            throw "Signed Offload-Setup.exe not found in signed-windows/"
+          }
+          Copy-Item -LiteralPath $signed.FullName -Destination "Offload-Setup.exe" -Force
+
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) {
+            throw "x64 signtool.exe not found for signature verification"
+          }
+          & $signtool.FullName verify /pa /v "Offload-Setup.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Offload-Setup.exe signature verification failed"
           }
 
       - uses: actions/upload-artifact@v4
@@ -252,7 +238,7 @@ jobs:
           name: windows-setup
           path: artifacts
 
-      - name: 发布到 GitHub Releases
+      - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

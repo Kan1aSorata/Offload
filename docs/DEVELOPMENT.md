@@ -98,7 +98,7 @@ A team's first notarization can take over an hour. If it times out, check status
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds both platforms in parallel and publishes them together to GitHub Releases:
 
 - **macOS**: Universal binary (`Offload.dmg`), Developer ID signed & notarized
-- **Windows**: x64 NSIS installer (`Offload-Setup.exe`), signed via **Azure Trusted Signing** (signs `Offload.exe`, uninstaller, and installer)
+- **Windows**: x64 NSIS installer (`Offload-Setup.exe`), signed via **SignPath Foundation** (`signpath/github-action-submit-signing-request@v3`)
 
 Every push and PR runs type checks and tests on both `macos-latest` and `windows-latest` via `.github/workflows/ci.yml`.
 
@@ -115,21 +115,20 @@ Every push and PR runs type checks and tests on both `macos-latest` and `windows
 1. **Certificate**: Open Keychain Access › My Certificates, right-click `Developer ID Application: …` → Export as `.p12` with a password; run `base64 -i cert.p12 | pbcopy` and paste into `APPLE_CERTIFICATE`.
 2. **Notarization key**: In App Store Connect › Users and Access › Integrations › App Store Connect API, generate a key (Developer role is sufficient), note the Key ID and Issuer ID, and download `.p8` (one-time download); run `pbcopy < AuthKey_XXXX.p8` and paste into `APPLE_API_KEY`.
 
-**One-time setup (Windows — Azure Trusted Signing)**: Add these 6 repository secrets in GitHub **Settings › Secrets and variables › Actions**:
+**One-time setup (Windows — SignPath Foundation)**: Add these entries in GitHub **Settings › Secrets and variables › Actions**:
 
-| Secret | Value |
-| --- | --- |
-| `AZURE_TENANT_ID` | Microsoft Entra ID (Azure AD) Tenant ID |
-| `AZURE_CLIENT_ID` | App Registration / Service Principal Application (client) ID |
-| `AZURE_CLIENT_SECRET` | Client secret value generated for the Service Principal |
-| `AZURE_SIGNING_ENDPOINT` | Regional endpoint URL, e.g. `https://eus.codesigning.azure.net` |
-| `AZURE_SIGNING_ACCOUNT` | Trusted Signing account name |
-| `AZURE_SIGNING_PROFILE` | Certificate profile name (Public Trust) |
+| Name | Kind | Value |
+| --- | --- | --- |
+| `SIGNPATH_API_TOKEN` | Secret | API token of a SignPath CI user with `Submitter` permission |
+| `SIGNPATH_ORGANIZATION_ID` | Variable (or Secret) | SignPath Organization ID |
+| `SIGNPATH_PROJECT_SLUG` | Variable (optional) | SignPath Project slug (defaults to `offload`) |
+| `SIGNPATH_SIGNING_POLICY_SLUG` | Variable (optional) | Signing Policy slug (defaults to `release-signing`) |
+| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Variable (optional) | Artifact Configuration slug (defaults to project default) |
 
-1. Create a **Trusted Signing Account** in Azure Portal, complete **Identity Validation**, and create a **Public Trust** certificate profile.
-2. Register an application in **Microsoft Entra ID › App registrations**, create a client secret, and note `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
-3. In your Trusted Signing Account › **Access control (IAM)**, assign the **Trusted Signing Certificate Profile Signer** role to that application.
-4. During `release.yml`, `scripts/sign-windows.ps1` is hooked into Tauri's `bundle.windows.signCommand` using Microsoft's official `Microsoft.Trusted.Signing.Client` (`Azure.CodeSigning.Dlib.dll`) and timestamps every binary via `http://timestamp.acs.microsoft.com`. If none of the 6 secrets are set, the workflow emits a warning and builds an unsigned installer for testing; if only a subset is set, the build fails fast to prevent accidentally shipping an unsigned release.
+1. Apply for a free open-source subscription at [signpath.org/apply](https://signpath.org/apply) (requires an OSI-approved `LICENSE`, a public release of the installer, MFA enabled, and the **Code signing policy** section in `README.md`).
+2. After approval, install the [SignPath GitHub App](https://github.com/apps/signpath) on the repository and link `GitHub.com` as the Trusted Build System in SignPath.
+3. Configure the SignPath Artifact Configuration for the uploaded ZIP artifact containing `Offload-Setup.exe` (with `<pe-file path="Offload-Setup.exe">` and `ProductName = Offload` metadata restriction).
+4. During `release.yml`, when `SIGNPATH_API_TOKEN` and `SIGNPATH_ORGANIZATION_ID` are set, the workflow submits `Offload-Setup.exe` to SignPath, waits up to 30 minutes for manual approval in the SignPath UI, downloads the signed installer, and verifies it with `signtool verify /pa /v`. If neither is set, the workflow emits a warning and publishes an unsigned installer; if only one is set, the build fails fast.
 
 **Cutting a release**:
 

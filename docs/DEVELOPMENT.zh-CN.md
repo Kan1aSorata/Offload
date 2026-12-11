@@ -95,9 +95,14 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 
 ### 自动发布（GitHub Actions）
 
-推送 `v*` 标签后，`.github/workflows/release.yml` 会在 macOS 上编译通用版、签名、公证 `.app` 与 `.dmg`，并发布到 Releases（文件名固定为 `Offload.dmg`，README 的下载链接始终指向最新版）。平时每次推送和 PR 由 `.github/workflows/ci.yml` 跑测试与类型检查。
+推送 `v*` 标签后，`.github/workflows/release.yml` 会并行构建双平台产物并统一发布到 GitHub Releases：
 
-**一次性配置**：在 GitHub 仓库 Settings › Secrets and variables › Actions 添加以下 5 个 Repository secrets。
+- **macOS**：编译通用版、签名并公证，产出 `Offload.dmg`
+- **Windows**：编译 x64 NSIS 安装包，通过 **SignPath Foundation** 签名（配置后生效），产出 `Offload-Setup.exe`
+
+平时每次推送和 PR 由 `.github/workflows/ci.yml` 在 `macos-latest` 与 `windows-latest` 上跑测试与类型检查。
+
+**一次性配置（macOS）**：在 GitHub 仓库 Settings › Secrets and variables › Actions 添加以下 5 个 Repository secrets。
 
 | 名称 | 内容 |
 | --- | --- |
@@ -109,6 +114,21 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 
 1. 证书：打开「钥匙串访问」，在「我的证书」里右键 `Developer ID Application: …` → 导出为 `.p12` 并设密码；然后 `base64 -i 证书.p12 | pbcopy`，粘贴为 `APPLE_CERTIFICATE`
 2. 公证密钥：App Store Connect › 用户和访问 › 集成 › App Store Connect API，生成一个密钥（角色选「开发者」即可），记下 Key ID 与页面上方的 Issuer ID，下载 `.p8`（只能下载一次）；`pbcopy < AuthKey_XXXX.p8` 后粘贴为 `APPLE_API_KEY`。若 `asc` 已在用某个 API 密钥且 `.p8` 还在，也可直接复用
+
+**一次性配置（Windows — SignPath Foundation）**：在 GitHub 仓库 Settings › Secrets and variables › Actions 添加以下配置：
+
+| 名称 | 类型 | 内容 |
+| --- | --- | --- |
+| `SIGNPATH_API_TOKEN` | Secret | SignPath 中具备 `Submitter` 权限的 CI 用户 API Token |
+| `SIGNPATH_ORGANIZATION_ID` | Variable（或 Secret） | SignPath Organization ID |
+| `SIGNPATH_PROJECT_SLUG` | Variable（可选） | SignPath Project slug（默认 `offload`） |
+| `SIGNPATH_SIGNING_POLICY_SLUG` | Variable（可选） | Signing Policy slug（默认 `release-signing`） |
+| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Variable（可选） | Artifact Configuration slug（默认使用项目默认配置） |
+
+1. 在 [signpath.org/apply](https://signpath.org/apply) 提交开源项目免费签名申请（需有 MIT 等 OSI 协议 `LICENSE`、已发布过安装包、开启 GitHub MFA，并在 `README.md` 写明 **Code signing policy**）。
+2. 获批后安装 [SignPath GitHub App](https://github.com/apps/signpath) 并在 SignPath 后台关联 `GitHub.com` 为 Trusted Build System。
+3. 在 SignPath 的 Artifact Configuration 中配置对上传 ZIP 包内 `Offload-Setup.exe` 的 Authenticode 签名（并限制 `ProductName = Offload`）。
+4. `release.yml` 检测到 `SIGNPATH_API_TOKEN` 与 `SIGNPATH_ORGANIZATION_ID` 均已配置时，会自动提交签名并等待最多 30 分钟的人工 Approve，完成后通过 `signtool verify /pa /v` 校验；两者均未配置时自动降级构建未签名包；只配了一半则会直接报错中止。
 
 **发布新版本**：
 

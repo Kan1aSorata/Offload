@@ -95,9 +95,14 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 
 ### 自動リリース（GitHub Actions）
 
-`v*` タグをプッシュすると `.github/workflows/release.yml` が実行され、macOS 上でユニバーサルビルド・署名・`.app` / `.dmg` の公証を行い、固定ファイル名 `Offload.dmg` として GitHub Releases に公開されます（README のダウンロードリンクは常に最新版を指します）。通常のプッシュおよび PR では `.github/workflows/ci.yml` がテストと型チェックを実行します。
+`v*` タグをプッシュすると `.github/workflows/release.yml` が macOS / Windows を並列ビルドし、まとめて GitHub Releases に公開します：
 
-**初回設定**：GitHub リポジトリの **Settings › Secrets and variables › Actions** に以下 5 つの Repository secrets を登録します。
+- **macOS**：ユニバーサルビルド・署名・公証を行い `Offload.dmg` を生成
+- **Windows**：x64 NSIS インストーラーをビルドし、**SignPath Foundation** で署名（設定時）して `Offload-Setup.exe` を生成
+
+通常のプッシュおよび PR では `.github/workflows/ci.yml` が `macos-latest` と `windows-latest` の両方でテストと型チェックを実行します。
+
+**初回設定（macOS）**：GitHub リポジトリの **Settings › Secrets and variables › Actions** に以下 5 つの Repository secrets を登録します。
 
 | 名前 | 内容 |
 | --- | --- |
@@ -109,6 +114,21 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 
 1. **証明書**：「キーチェーンアクセス」›「自分の証明書」で `Developer ID Application: …` を右クリック → パスワード付きで `.p12` に書き出し、`base64 -i cert.p12 | pbcopy` の結果を `APPLE_CERTIFICATE` に貼り付けます。
 2. **公証キー**：App Store Connect › ユーザとアクセス › 統合 › App Store Connect API でキーを生成（役割は「Developer」で十分）、Key ID と Issuer ID を控え、`.p8`（1 回のみダウンロード可能）を取得し、`pbcopy < AuthKey_XXXX.p8` の結果を `APPLE_API_KEY` に貼り付けます。
+
+**初回設定（Windows — SignPath Foundation）**：GitHub リポジトリの **Settings › Secrets and variables › Actions** に以下を登録します。
+
+| 名前 | 種別 | 内容 |
+| --- | --- | --- |
+| `SIGNPATH_API_TOKEN` | Secret | SignPath で `Submitter` 権限を持つ CI ユーザーの API Token |
+| `SIGNPATH_ORGANIZATION_ID` | Variable（または Secret） | SignPath の Organization ID |
+| `SIGNPATH_PROJECT_SLUG` | Variable（任意） | SignPath の Project slug（既定値 `offload`） |
+| `SIGNPATH_SIGNING_POLICY_SLUG` | Variable（任意） | Signing Policy slug（既定値 `release-signing`） |
+| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Variable（任意） | Artifact Configuration slug（既定はプロジェクトのデフォルト） |
+
+1. [signpath.org/apply](https://signpath.org/apply) から無料オープンソース枠を申請します（OSI 準拠 `LICENSE`、インストーラーの公開済みリリース、MFA 有効化、`README.md` への **Code signing policy** 記載が必要）。
+2. 承認後、[SignPath GitHub App](https://github.com/apps/signpath) をリポジトリにインストールし、SignPath 側で Trusted Build System に `GitHub.com` を紐付けます。
+3. SignPath の Artifact Configuration でアップロードされた ZIP 内の `Offload-Setup.exe` に対する Authenticode 署名（および `ProductName = Offload` のメタデータ制限）を設定します。
+4. `release.yml` は `SIGNPATH_API_TOKEN` と `SIGNPATH_ORGANIZATION_ID` の両方が設定されている場合に SignPath へ署名リクエストを送信し、最大 30 分間手動承認を待機したうえで `signtool verify /pa /v` で検証します。両方未設定の場合は警告を出して未署名ビルドを生成し、片方のみ設定されている場合はエラー終了します。
 
 **新バージョンのリリース手順**：
 
