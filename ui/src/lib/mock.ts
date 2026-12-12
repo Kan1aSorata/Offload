@@ -1,6 +1,17 @@
 // 仅开发模式：在普通浏览器里预览界面（pnpm dev 后打开 http://localhost:1420/?state=copying#/popover）。
 // 模拟 Tauri 的 IPC，状态可选 idle | scanning | copying | checking | syncing | paused | done | nonew | nospace | verify | removed | waiting | notarget
-import { isWindows, type Config, type JobRow, type Language, type Locale, type Snapshot, type TargetStatus, type VolumeInfo } from "./api";
+import {
+  isWindows,
+  type CloudAccountStatus,
+  type CloudSnapshot,
+  type Config,
+  type JobRow,
+  type Language,
+  type Locale,
+  type Snapshot,
+  type TargetStatus,
+  type VolumeInfo,
+} from "./api";
 import { detectBrowserLocale, parseLocaleTag } from "./i18n";
 
 type Cb = (e: { event: string; id: number; payload: unknown }) => void;
@@ -32,6 +43,35 @@ export function installMock() {
     notify_finish: true,
     onboarded: true,
     language: initialLang,
+    gdrive: {
+      enabled: params.get("cloud") === "uploading",
+      root_folder_name: "Offload",
+      root_folder_id: null,
+      filter: "photos_only",
+      client_id: null,
+      client_secret: null,
+      account_email: params.get("cloud") === "uploading" ? "photographer@gmail.com" : null,
+      account_name: params.get("cloud") === "uploading" ? "Demo User" : null,
+    },
+  };
+
+  let cloudConnected = params.get("cloud") === "uploading";
+  let cloudSnap: CloudSnapshot = {
+    state: cloudConnected ? "uploading" : "disabled",
+    enabled: cloudConnected,
+    connected: cloudConnected,
+    paused: false,
+    account_email: config.gdrive.account_email,
+    account_name: config.gdrive.account_name,
+    current_file: cloudConnected ? "IMG_4821.JPG" : null,
+    file_bytes_done: cloudConnected ? 4.2e6 : 0,
+    file_bytes_total: cloudConnected ? 8.5e6 : 0,
+    pending_count: cloudConnected ? 12 : 0,
+    done_count: cloudConnected ? 48 : 0,
+    failed_count: 0,
+    pending_bytes: cloudConnected ? 96e6 : 0,
+    speed_bps: cloudConnected ? 3.2e6 : 0,
+    last_error: null,
   };
 
   const base: Snapshot = {
@@ -160,6 +200,45 @@ export function installMock() {
       files_recorded: 1284,
     }),
     complete_onboarding: () => config,
+    get_cloud_state: () => cloudSnap,
+    gdrive_status: (): CloudAccountStatus => ({
+      connected: cloudConnected,
+      has_builtin_credentials: false,
+      has_credentials: !!config.gdrive.client_id,
+      scope: "https://www.googleapis.com/auth/drive.file",
+      email: config.gdrive.account_email,
+      display_name: config.gdrive.account_name,
+      quota_limit: cloudConnected ? 15e9 : null,
+      quota_usage: cloudConnected ? 4.2e9 : null,
+    }),
+    gdrive_connect: () => {
+      cloudConnected = true;
+      config = {
+        ...config,
+        gdrive: { ...config.gdrive, enabled: true, account_email: "photographer@gmail.com", account_name: "Demo User" },
+      };
+      cloudSnap = { ...cloudSnap, state: "idle", enabled: true, connected: true, account_email: "photographer@gmail.com", account_name: "Demo User" };
+      emit("settings-changed", config);
+      emit("cloud-progress", cloudSnap);
+      return { config, status: handlers.gdrive_status({}) };
+    },
+    gdrive_disconnect: () => {
+      cloudConnected = false;
+      config = {
+        ...config,
+        gdrive: { ...config.gdrive, enabled: false, account_email: null, account_name: null, root_folder_id: null },
+      };
+      cloudSnap = { ...cloudSnap, state: "disabled", enabled: false, connected: false, account_email: null, account_name: null };
+      emit("settings-changed", config);
+      emit("cloud-progress", cloudSnap);
+      return config;
+    },
+    gdrive_import_credentials: () => null,
+    cloud_pause: () => emit("cloud-progress", (cloudSnap = { ...cloudSnap, paused: true, state: "paused" })),
+    cloud_resume: () => emit("cloud-progress", (cloudSnap = { ...cloudSnap, paused: false, state: cloudSnap.pending_count > 0 ? "uploading" : "idle" })),
+    cloud_retry: () => emit("cloud-progress", (cloudSnap = { ...cloudSnap, failed_count: 0, state: "idle", last_error: null })),
+    cloud_scan_local: () => emit("cloud-progress", (cloudSnap = { ...cloudSnap, pending_count: cloudSnap.pending_count + 5, state: "uploading" })),
+    recent_cloud_uploads: () => [],
     "plugin:event|listen": (a) => {
       const ev = a.event as string;
       listeners.set(ev, [...(listeners.get(ev) ?? []), a.handler as number]);

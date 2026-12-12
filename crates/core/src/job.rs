@@ -11,6 +11,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::config::Config;
 use crate::copier::{copy_verified, CopyError, CopyOptions};
+use crate::gdrive::{self, CloudCommand};
 use crate::i18n::Locale;
 use crate::manifest::{FileRecord, Manifest};
 use crate::planner::{self, PlanInput};
@@ -209,6 +210,8 @@ pub struct Runner {
     failed: Vec<Job>,
     /// 本次运行中已完成的卡及完成时刻：睡眠唤醒、扩展坞重连导致的重复挂载不重复提示
     completed: HashMap<String, Instant>,
+    /// 可选：唤醒后台云上传线程（Google Drive）
+    cloud_wake: Option<Sender<CloudCommand>>,
 }
 
 /// 完成后这段时间内同一张卡再次挂载，视为系统重新挂载
@@ -240,7 +243,13 @@ impl Runner {
             waiting: Vec::new(),
             failed: Vec::new(),
             completed: HashMap::new(),
+            cloud_wake: None,
         }
+    }
+
+    pub fn with_cloud_wake(mut self, tx: Sender<CloudCommand>) -> Self {
+        self.cloud_wake = Some(tx);
+        self
     }
 
     fn config(&self) -> Config {
@@ -323,6 +332,9 @@ impl Runner {
                 if !self.waiting.is_empty() && self.config().target_connected() {
                     let jobs = std::mem::take(&mut self.waiting);
                     self.requeue_front(jobs);
+                }
+                if let Some(tx) = &self.cloud_wake {
+                    let _ = tx.send(CloudCommand::Wake);
                 }
             }
             Command::CardRemoved { bsd } => {
@@ -493,6 +505,19 @@ impl Runner {
                             hash: Some(hash),
                             dest_path: &task.dst,
                         });
+                        // 若已开启 Google Drive 联动且符合过滤范围，自动入队后台异步上传
+                        let gdrive_cfg = self.config().gdrive;
+                        if gdrive_cfg.enabled && gdrive::should_upload(&task.dst, gdrive_cfg.filter) {
+                            let remote = gdrive::relative_remote_path(&target, &task.dst);
+                            if matches!(
+                                self.manifest.enqueue_cloud_upload(gdrive::PROVIDER, &task.dst, &remote, task.size),
+                                Ok(true)
+                            ) {
+                                if let Some(tx) = &self.cloud_wake {
+                                    let _ = tx.send(CloudCommand::Wake);
+                                }
+                            }
+                        }
                         self.progress.file_done();
                         copied.push(task);
                         break;
@@ -768,5 +793,27 @@ mod tests {
         assert_eq!(v.title(Locale::Zh), "2 个文件校验未通过");
         assert_eq!(v.title(Locale::Ja), "2 件のファイルの検証に失敗");
         assert_eq!(v.title(Locale::En), "2 files failed verification");
+    }
+
+    #[test]
+    fn enqueues_photos_for_gdrive_when_enabled() {
+        let card = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (mut r, _nrx, _progress) = setup(card.path(), target.path());
+        let (ctx, crx) = unbounded();
+        r = r.with_cloud_wake(ctx);
+        {
+            let mut cfg = r.cfg.write().unwrap();
+            cfg.gdrive.enabled = true;
+            cfg.gdrive.filter = crate::config::CloudUploadFilter::PhotosOnly;
+        }
+        fs::write(card.path().join("DCIM/100CANON/IMG_0001.JPG"), vec![1u8; 500]).unwrap();
+        fs::write(card.path().join("DCIM/100CANON/IMG_0001.CR3"), vec![2u8; 800]).unwrap();
+
+        assert!(matches!(r.run_job(&job(card.path())), Outcome::Finished));
+        let stats = r.manifest.cloud_upload_stats(gdrive::PROVIDER).unwrap();
+        assert_eq!(stats.pending, 1);
+        assert_eq!(stats.pending_bytes, 500);
+        assert!(matches!(crx.try_recv(), Ok(CloudCommand::Wake)));
     }
 }

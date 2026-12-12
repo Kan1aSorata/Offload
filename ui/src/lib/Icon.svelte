@@ -17,7 +17,11 @@
     | "disk"
     | "circle"
     | "info"
-    | "close";
+    | "close"
+    | "cloud"
+    | "cloud-check"
+    | "cloud-alert"
+    | "refresh";
 
   let { name, size = 20, color = "currentColor", width = 1.5 }: { name: Name; size?: number; color?: string; width?: number } = $props();
 </script>
@@ -73,5 +77,15 @@
     <circle cx="10" cy="10" r="7.5" />
   {:else if name === "close"}
     <path d="M6 6l8 8M14 6l-8 8" />
+  {:else if name === "cloud"}
+    <path d="M6.2 15.5h8.1a3.2 3.2 0 0 0 .5-6.36A4.6 4.6 0 0 0 6 7.8a3.6 3.6 0 0 0 .2 7.7Z" />
+  {:else if name === "cloud-check"}
+    <path d="M6.2 15.5h8.1a3.2 3.2 0 0 0 .5-6.36A4.6 4.6 0 0 0 6 7.8a3.6 3.6 0 0 0 .2 7.7Z" />
+    <path d="M7.6 11.7l1.8 1.8 3.2-3.4" />
+  {:else if name === "cloud-alert"}
+    <path d="M6.2 15.5h8.1a3.2 3.2 0 0 0 .5-6.36A4.6 4.6 0 0 0 6 7.8a3.6 3.6 0 0 0 .2 7.7Z" />
+    <path d="M10 9.4v2.6M10 13.7v.1" />
+  {:else if name === "refresh"}
+    <path d="M15.8 10a5.8 5.8 0 1 1-1.5-3.9M15.8 4.2v2.9h-2.9" />
   {/if}
 </svg>

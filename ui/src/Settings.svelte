@@ -4,7 +4,9 @@
     api,
     on,
     fmtBytes,
+    fmtSpeed,
     fmtWhen,
+    percent,
     type Config,
     type TargetStatus,
     type JobRow,
@@ -14,6 +16,10 @@
     type Snapshot,
     type Language,
     type Locale,
+    type CloudAccountStatus,
+    type CloudSnapshot,
+    type CloudUploadFilter,
+    type GoogleDriveConfig,
   } from "./lib/api";
   import { applyHtmlLang, detectBrowserLocale, languageOptions, messages, resolveLocale } from "./lib/i18n";
   import Switch from "./lib/Switch.svelte";
@@ -21,8 +27,8 @@
   import Icon from "./lib/Icon.svelte";
   import { PRESETS, renderTemplate, templateOf, variablesFor } from "./lib/layout";
 
-  type Page = "general" | "backup" | "notifications" | "about";
-  const pageIds: Page[] = ["general", "backup", "notifications", "about"];
+  type Page = "general" | "backup" | "cloud" | "notifications" | "about";
+  const pageIds: Page[] = ["general", "backup", "cloud", "notifications", "about"];
 
   const hashQuery = location.hash.split("?")[1] ?? "";
   const initialPage = new URLSearchParams(hashQuery).get("page");
@@ -32,9 +38,22 @@
   let cfg = $state<Config | null>(null);
   let systemLocale = $state<Locale>(detectBrowserLocale());
   let target = $state<TargetStatus | null>(null);
+  let cloudStatus = $state<CloudAccountStatus | null>(null);
+  let cloudSnap = $state<CloudSnapshot | null>(null);
+  let connectingCloud = $state(false);
+  let showCustomCreds = $state(false);
   let jobs = $state<JobRow[]>([]);
   let info = $state<AppInfo | null>(null);
   let error = $state("");
+
+  // Google Drive 文本输入草稿
+  let rootFolderDraft = $state("Offload");
+  let clientIdDraft = $state("");
+  let clientSecretDraft = $state("");
+  let rootFolderInput = $state<HTMLInputElement | null>(null);
+  let clientIdInput = $state<HTMLInputElement | null>(null);
+  let clientSecretInput = $state<HTMLInputElement | null>(null);
+  let cloudSaveTimer: ReturnType<typeof setTimeout> | undefined;
 
   let locale = $derived(resolveLocale(cfg?.language, systemLocale));
   let m = $derived(messages(locale));
@@ -47,11 +66,24 @@
   });
 
   async function refresh() {
-    const [c, t, sys] = await Promise.all([api.getSettings(), api.targetStatus(), api.getSystemLocale()]);
+    const [c, t, sys, cs] = await Promise.all([
+      api.getSettings(),
+      api.targetStatus(),
+      api.getSystemLocale(),
+      api.getCloudState(),
+    ]);
     cfg = c;
     target = t;
+    cloudSnap = cs;
     if (sys) systemLocale = sys;
     if (page === "about") loadAbout();
+    if (page === "cloud") loadCloud();
+  }
+
+  async function loadCloud() {
+    const [st, cs] = await Promise.all([api.gdriveStatus(), api.getCloudState()]);
+    cloudStatus = st;
+    cloudSnap = cs;
   }
 
   async function loadAbout() {
@@ -65,6 +97,9 @@
       on<Config>("settings-changed", (c) => {
         cfg = c;
         api.targetStatus().then((t) => (target = t));
+      }),
+      on<CloudSnapshot>("cloud-progress", (s) => {
+        cloudSnap = s;
       }),
       on("window-shown", refresh),
       on<string>("settings-page", (p) => selectPage(p as Page)),
@@ -85,13 +120,16 @@
     ];
     return () => {
       clearTimeout(saveTimer);
+      clearTimeout(cloudSaveTimer);
       subs.forEach((p) => p.then((u) => u()));
     };
   });
 
   function selectPage(p: Page) {
     page = p;
+    error = "";
     if (p === "about") loadAbout();
+    if (p === "cloud") loadCloud();
   }
 
   async function update<K extends keyof Config>(key: K, value: Config[K]) {
@@ -99,6 +137,79 @@
     error = "";
     try {
       cfg = await api.setSettings({ ...cfg, [key]: value });
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function updateGdrive(patch: Partial<GoogleDriveConfig>) {
+    if (!cfg) return;
+    error = "";
+    try {
+      cfg = await api.setSettings({ ...cfg, gdrive: { ...cfg.gdrive, ...patch } });
+      cloudStatus = await api.gdriveStatus();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function scheduleCloudDraftSave() {
+    clearTimeout(cloudSaveTimer);
+    cloudSaveTimer = setTimeout(() => {
+      updateGdrive({
+        root_folder_name: rootFolderDraft.trim() || "Offload",
+        client_id: clientIdDraft.trim() || null,
+        client_secret: clientSecretDraft.trim() || null,
+      });
+    }, 450);
+  }
+
+  async function connectGoogleDrive() {
+    error = "";
+    connectingCloud = true;
+    try {
+      // 先把尚未落盘的输入框草稿保存
+      if (cfg) {
+        const nextId = clientIdDraft.trim() || null;
+        const nextSec = clientSecretDraft.trim() || null;
+        if (nextId !== cfg.gdrive.client_id || nextSec !== cfg.gdrive.client_secret) {
+          cfg = await api.setSettings({
+            ...cfg,
+            gdrive: { ...cfg.gdrive, client_id: nextId, client_secret: nextSec },
+          });
+        }
+      }
+      const res = await api.gdriveConnect();
+      cfg = res.config;
+      cloudStatus = res.status;
+      cloudSnap = await api.getCloudState();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      connectingCloud = false;
+    }
+  }
+
+  async function disconnectGoogleDrive() {
+    error = "";
+    try {
+      cfg = await api.gdriveDisconnect();
+      await loadCloud();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function importCredentials() {
+    error = "";
+    try {
+      const c = await api.gdriveImportCredentials();
+      if (c) {
+        cfg = c;
+        clientIdDraft = c.gdrive.client_id ?? "";
+        clientSecretDraft = c.gdrive.client_secret ?? "";
+        cloudStatus = await api.gdriveStatus();
+      }
     } catch (e) {
       error = String(e);
     }
@@ -164,7 +275,25 @@
   $effect(() => {
     // 进入页面或设置被外部改动时同步草稿（正在输入时不覆盖）
     if (cfg && document.activeElement !== draftInput) draft = cfg.folder_template;
+    if (cfg && document.activeElement !== rootFolderInput) rootFolderDraft = cfg.gdrive.root_folder_name || "Offload";
+    if (cfg && document.activeElement !== clientIdInput) clientIdDraft = cfg.gdrive.client_id ?? "";
+    if (cfg && document.activeElement !== clientSecretInput) clientSecretDraft = cfg.gdrive.client_secret ?? "";
   });
+
+  const filterKeys: CloudUploadFilter[] = ["photos_only", "photos_and_raw", "all_media"];
+  let filterOptions = $derived(filterKeys.map((value) => ({ value, label: m.settings.cloud.filters[value] })));
+  let cloudQuotaPct = $derived(
+    cloudStatus?.quota_limit && cloudStatus.quota_usage != null
+      ? percent(cloudStatus.quota_usage, cloudStatus.quota_limit)
+      : null,
+  );
+  let cloudFilePct = $derived(
+    cloudSnap ? percent(cloudSnap.file_bytes_done, cloudSnap.file_bytes_total) : 0,
+  );
+  let cloudSpeed = $derived(fmtSpeed(cloudSnap?.speed_bps ?? 0));
+  let hasCredsReady = $derived(
+    !!(cloudStatus?.has_builtin_credentials || clientIdDraft.trim() || cfg?.gdrive.client_id),
+  );
 
   function statusLabel(j: JobRow): { text: string; tone: string } {
     const st = m.settings.about.status;
@@ -303,6 +432,205 @@
           <div class="row">
             <span>{m.settings.backup.popoverDensity}</span>
             <Segmented label={m.settings.backup.popoverDensity} value={cfg.popover_density} options={densityOptions} onchange={(v) => update("popover_density", v)} />
+          </div>
+        </div>
+      </section>
+    {:else if page === "cloud"}
+      <h1 class="title">{m.settings.pages.cloud}</h1>
+
+      <section>
+        <h2>{m.settings.cloud.accountSection}</h2>
+        <div class="group">
+          <div class="row">
+            <div class="col">
+              {#if cloudStatus?.connected}
+                <span class="h">{m.settings.cloud.connectedAs(cloudStatus.email ?? cloudStatus.display_name ?? "Google Drive")}</span>
+                {#if cloudStatus.quota_limit != null && cloudStatus.quota_usage != null}
+                  <span class="small muted num">
+                    {m.settings.cloud.quotaLabel(fmtBytes(cloudStatus.quota_usage), fmtBytes(cloudStatus.quota_limit))}
+                  </span>
+                {/if}
+              {:else}
+                <span>{m.settings.cloud.notConnected}</span>
+                <span class="small muted">{m.settings.cloud.notConnectedSub}</span>
+              {/if}
+            </div>
+            {#if cloudStatus?.connected}
+              <button class="btn sm" onclick={disconnectGoogleDrive}>{m.settings.cloud.disconnect}</button>
+            {:else}
+              <button
+                class="btn sm primary"
+                disabled={connectingCloud || !hasCredsReady}
+                onclick={connectGoogleDrive}
+              >
+                {connectingCloud ? m.settings.cloud.connecting : m.settings.cloud.connect}
+              </button>
+            {/if}
+          </div>
+          {#if cloudStatus?.connected && cloudQuotaPct != null}
+            <div class="row stack">
+              <div class="bar"><div style:width="{cloudQuotaPct}%"></div></div>
+            </div>
+          {/if}
+        </div>
+        <div class="callout tone-ac">
+          <Icon name="lock" color="var(--acink)" />
+          <div class="body">
+            <span class="h">{m.settings.cloud.scopeTitle}</span>
+            <span class="small">{m.settings.cloud.scopeBody}</span>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>{m.settings.cloud.credentialsSection}</h2>
+        <div class="group">
+          {#if cloudStatus?.has_builtin_credentials && !showCustomCreds}
+            <div class="row">
+              <span class="small muted">{m.settings.cloud.credentialsToggle}</span>
+              <button class="btn sm" onclick={() => (showCustomCreds = true)}>{m.common.changeEllipsis}</button>
+            </div>
+          {:else}
+            <div class="row stack">
+              <div class="row-inline">
+                <span class="small muted">{m.settings.cloud.credentialsHint}</span>
+                <button class="btn sm" onclick={importCredentials}>{m.settings.cloud.importJson}</button>
+              </div>
+              <label class="col field-group">
+                <span class="caption muted">{m.settings.cloud.clientIdLabel}</span>
+                <input
+                  class="field mono"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="xxxx.apps.googleusercontent.com"
+                  bind:this={clientIdInput}
+                  bind:value={clientIdDraft}
+                  oninput={scheduleCloudDraftSave}
+                />
+              </label>
+              <label class="col field-group">
+                <span class="caption muted">{m.settings.cloud.clientSecretLabel}</span>
+                <input
+                  class="field mono"
+                  type="password"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder={m.settings.cloud.clientSecretPlaceholder}
+                  bind:this={clientSecretInput}
+                  bind:value={clientSecretDraft}
+                  oninput={scheduleCloudDraftSave}
+                />
+              </label>
+            </div>
+          {/if}
+        </div>
+      </section>
+
+      <section>
+        <h2>{m.settings.cloud.syncSection}</h2>
+        <div class="group">
+          <div class="row">
+            <div class="col">
+              <span>{m.settings.cloud.enableAutoUpload}</span>
+              <span class="small muted">{m.settings.cloud.enableAutoUploadSub}</span>
+            </div>
+            <Switch
+              label={m.settings.cloud.enableAutoUpload}
+              checked={cfg.gdrive.enabled}
+              onchange={(v) => updateGdrive({ enabled: v })}
+            />
+          </div>
+          <div class="row">
+            <div class="col">
+              <span>{m.settings.cloud.filterLabel}</span>
+              <span class="small muted">{m.settings.cloud.filterSub}</span>
+            </div>
+            <select
+              class="select"
+              aria-label={m.settings.cloud.filterLabel}
+              value={cfg.gdrive.filter}
+              onchange={(e) => updateGdrive({ filter: e.currentTarget.value as CloudUploadFilter })}
+            >
+              {#each filterOptions as o (o.value)}
+                <option value={o.value}>{o.label}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="row stack">
+            <div class="col">
+              <span>{m.settings.cloud.rootFolderLabel}</span>
+              <span class="small muted">{m.settings.cloud.rootFolderSub}</span>
+            </div>
+            <input
+              class="field mono"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="Offload"
+              bind:this={rootFolderInput}
+              bind:value={rootFolderDraft}
+              oninput={scheduleCloudDraftSave}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>{m.settings.cloud.queueSection}</h2>
+        <div class="group">
+          <div class="row">
+            <div class="col">
+              <span class="num">
+                {m.settings.cloud.queueStats(
+                  cloudSnap?.pending_count ?? 0,
+                  cloudSnap?.done_count ?? 0,
+                  cloudSnap?.failed_count ?? 0,
+                )}
+              </span>
+              {#if cloudSnap?.state === "uploading" && cloudSnap.current_file}
+                <span class="small muted mono">
+                  {m.settings.cloud.uploadingNow(cloudSnap.current_file, cloudFilePct)}
+                  {#if cloudSnap.speed_bps > 0} · {cloudSpeed.value} {cloudSpeed.unit}{/if}
+                </span>
+              {:else if cloudSnap?.state === "waiting_local"}
+                <span class="small" style="color: var(--wn)">{m.settings.cloud.waitingLocalHint}</span>
+              {:else if cloudSnap?.state === "auth_required"}
+                <span class="small" style="color: var(--dg)">{cloudSnap.last_error ?? m.settings.cloud.authRequiredHint}</span>
+              {:else if cloudSnap?.last_error}
+                <span class="small" style="color: var(--dg)">{cloudSnap.last_error}</span>
+              {:else if cloudStatus?.connected && cfg.gdrive.enabled}
+                <span class="small muted">{m.settings.cloud.idleHint}</span>
+              {/if}
+            </div>
+            <div class="btn-row">
+              {#if cloudSnap?.state === "uploading" || cloudSnap?.state === "paused"}
+                {#if cloudSnap.paused}
+                  <button class="btn sm primary" onclick={() => api.cloudResume()}>{m.settings.cloud.resume}</button>
+                {:else}
+                  <button class="btn sm" onclick={() => api.cloudPause()}>{m.settings.cloud.pause}</button>
+                {/if}
+              {/if}
+              {#if (cloudSnap?.failed_count ?? 0) > 0}
+                <button class="btn sm" onclick={() => api.cloudRetry()}>{m.settings.cloud.retryFailed}</button>
+              {/if}
+            </div>
+          </div>
+          {#if cloudSnap?.state === "uploading"}
+            <div class="row stack">
+              <div class="bar"><div style:width="{cloudFilePct}%"></div></div>
+            </div>
+          {/if}
+          <div class="row">
+            <div class="col">
+              <span>{m.settings.cloud.scanExisting}</span>
+              <span class="small muted">{m.settings.cloud.scanExistingSub}</span>
+            </div>
+            <button
+              class="btn sm"
+              disabled={!cloudStatus?.connected || !cfg.gdrive.enabled || !target?.connected}
+              onclick={() => api.cloudScanLocal()}
+            >
+              {m.settings.cloud.scanExistingBtn}
+            </button>
           </div>
         </div>
       </section>
@@ -575,5 +903,32 @@
     border-radius: 999px;
     font-weight: 600;
     flex-shrink: 0;
+  }
+  .row-inline {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .field-group {
+    gap: 4px;
+  }
+  .btn-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .bar {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--s3);
+    overflow: hidden;
+  }
+  .bar > div {
+    height: 100%;
+    border-radius: 2px;
+    background: var(--ac);
+    transition: width 0.2s linear;
   }
 </style>

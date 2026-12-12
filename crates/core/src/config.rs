@@ -48,6 +48,97 @@ pub enum PopoverDensity {
     Detailed,
 }
 
+/// 自动同步到 Google Drive 的文件类型范围
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudUploadFilter {
+    /// 仅常规图片（JPG/PNG/HEIC/HEIF/TIFF/WebP），省空间、速度快
+    #[default]
+    PhotosOnly,
+    /// 所有图片，包含相机 RAW（ARW/CR3/CR2/NEF/DNG/RAF 等）
+    PhotosAndRaw,
+    /// 全部已备份文件（含视频与附属文件）
+    AllMedia,
+}
+
+/// Google Drive 联动配置（严格仅申请 `drive.file` 权限）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoogleDriveConfig {
+    /// 本地备份校验完成后是否自动入队上传至 Google Drive
+    pub enabled: bool,
+    /// 云端根目录名称（在「我的云端硬盘」中由 Offload 自动创建/复用）
+    pub root_folder_name: String,
+    /// 已缓存的云端根目录 ID（改名或切换账号时清空）
+    pub root_folder_id: Option<String>,
+    /// 自动上传的文件类型范围
+    pub filter: CloudUploadFilter,
+    /// 可选自定义 Google OAuth Desktop Client ID（留空时回退编译期内置值）
+    pub client_id: Option<String>,
+    /// 可选自定义 Google OAuth Desktop Client Secret（留空时回退编译期内置值）
+    pub client_secret: Option<String>,
+    /// 已连接 Google 账号的邮箱（仅用于展示）
+    pub account_email: Option<String>,
+    /// 已连接 Google 账号的显示名（仅用于展示）
+    pub account_name: Option<String>,
+}
+
+impl Default for GoogleDriveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            root_folder_name: "Offload".to_string(),
+            root_folder_id: None,
+            filter: CloudUploadFilter::PhotosOnly,
+            client_id: None,
+            client_secret: None,
+            account_email: None,
+            account_name: None,
+        }
+    }
+}
+
+impl GoogleDriveConfig {
+    pub const DEFAULT_ROOT_FOLDER: &'static str = "Offload";
+
+    fn non_empty(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn builtin_client_id() -> Option<&'static str> {
+        Self::non_empty(option_env!("OFFLOAD_GDRIVE_CLIENT_ID"))
+    }
+
+    pub fn builtin_client_secret() -> Option<&'static str> {
+        Self::non_empty(option_env!("OFFLOAD_GDRIVE_CLIENT_SECRET"))
+    }
+
+    pub fn has_builtin_credentials() -> bool {
+        Self::builtin_client_id().is_some()
+    }
+
+    pub fn effective_client_id(&self) -> Option<&str> {
+        Self::non_empty(self.client_id.as_deref()).or_else(|| Self::builtin_client_id())
+    }
+
+    pub fn effective_client_secret(&self) -> Option<&str> {
+        // 仅当未自定义 client_id 时才回退内置 secret，避免混用两套凭据
+        if Self::non_empty(self.client_id.as_deref()).is_some() {
+            Self::non_empty(self.client_secret.as_deref())
+        } else {
+            Self::non_empty(self.client_secret.as_deref()).or_else(|| Self::builtin_client_secret())
+        }
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        self.effective_client_id().is_some()
+    }
+
+    pub fn effective_root_folder_name(&self) -> &str {
+        Self::non_empty(Some(&self.root_folder_name)).unwrap_or(Self::DEFAULT_ROOT_FOLDER)
+    }
+}
+
 /// 持久化到 settings.json 的用户配置
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,6 +170,8 @@ pub struct Config {
     pub onboarded: bool,
     /// 界面与通知语言（默认跟随系统）
     pub language: Language,
+    /// Google Drive 自动备份配置
+    pub gdrive: GoogleDriveConfig,
 }
 
 impl Default for Config {
@@ -99,6 +192,7 @@ impl Default for Config {
             notify_finish: true,
             onboarded: false,
             language: Language::Auto,
+            gdrive: GoogleDriveConfig::default(),
         }
     }
 }
@@ -258,5 +352,25 @@ mod tests {
         assert_eq!(infer_rel_path(std::path::Path::new("/Volumes/Photos SSD/Cards")), Some(PathBuf::from("Cards")));
         assert_eq!(infer_rel_path(std::path::Path::new("E:\\Cards\\2026")), Some(PathBuf::from("Cards\\2026")));
         assert_eq!(infer_rel_path(std::path::Path::new("E:\\")), Some(PathBuf::from("")));
+    }
+
+    #[test]
+    fn gdrive_config_defaults_and_fallback() {
+        let old: Config = serde_json::from_str(r#"{"auto_eject":false}"#).unwrap();
+        assert!(!old.gdrive.enabled);
+        assert_eq!(old.gdrive.effective_root_folder_name(), "Offload");
+        assert_eq!(old.gdrive.filter, CloudUploadFilter::PhotosOnly);
+
+        let mut g = GoogleDriveConfig {
+            root_folder_name: "   ".into(),
+            client_id: Some(" my-id.apps.googleusercontent.com ".into()),
+            client_secret: Some(" my-secret ".into()),
+            ..Default::default()
+        };
+        assert_eq!(g.effective_root_folder_name(), "Offload");
+        assert_eq!(g.effective_client_id(), Some("my-id.apps.googleusercontent.com"));
+        assert_eq!(g.effective_client_secret(), Some("my-secret"));
+        g.root_folder_name = "Camera Backups".into();
+        assert_eq!(g.effective_root_folder_name(), "Camera Backups");
     }
 }

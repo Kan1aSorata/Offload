@@ -1,5 +1,5 @@
 // 应用内三语（简体中文 / 日本語 / English）词典与语言解析
-import type { FailReason, FileStage, FolderLayout, Language, Locale, PopoverDensity } from "./api";
+import type { CloudUploadFilter, FailReason, FileStage, FolderLayout, Language, Locale, PopoverDensity } from "./api";
 import { fmtBytes, isWindows } from "./api";
 
 export function parseLocaleTag(tag: string | null | undefined): Locale | null {
@@ -140,10 +140,57 @@ export interface Messages {
     waitingSubtitle: string;
     waitingTitle: (target: string) => string;
     waitingSub: string;
+    cloudTitle: string;
+    cloudUploading: (pending: number) => string;
+    cloudPaused: (pending: number) => string;
+    cloudWaitingLocal: (pending: number) => string;
+    cloudAuthRequired: string;
+    cloudError: (failed: number) => string;
+    cloudSynced: (done: number) => string;
+    cloudOpenSettings: string;
   };
   settings: {
     navAria: string;
-    pages: { general: string; backup: string; notifications: string; about: string };
+    pages: { general: string; backup: string; cloud: string; notifications: string; about: string };
+    cloud: {
+      accountSection: string;
+      notConnected: string;
+      notConnectedSub: string;
+      connectedAs: (nameOrEmail: string) => string;
+      connect: string;
+      connecting: string;
+      disconnect: string;
+      quotaLabel: (used: string, total: string) => string;
+      scopeTitle: string;
+      scopeBody: string;
+      credentialsSection: string;
+      credentialsHint: string;
+      credentialsToggle: string;
+      importJson: string;
+      clientIdLabel: string;
+      clientSecretLabel: string;
+      clientSecretPlaceholder: string;
+      syncSection: string;
+      enableAutoUpload: string;
+      enableAutoUploadSub: string;
+      filterLabel: string;
+      filterSub: string;
+      filters: Record<CloudUploadFilter, string>;
+      rootFolderLabel: string;
+      rootFolderSub: string;
+      queueSection: string;
+      queueStats: (pending: number, done: number, failed: number) => string;
+      uploadingNow: (file: string, pct: number) => string;
+      waitingLocalHint: string;
+      authRequiredHint: string;
+      idleHint: string;
+      pause: string;
+      resume: string;
+      retryFailed: string;
+      scanExisting: string;
+      scanExistingSub: string;
+      scanExistingBtn: string;
+    };
     backup: {
       destinationSection: string;
       backupTo: string;
@@ -383,10 +430,61 @@ const zh: Messages = {
     waitingSubtitle: "等待目标盘",
     waitingTitle: (target) => `未找到 ${target}，接入后将自动继续，卡未弹出`,
     waitingSub: "接入已设置的目标盘，或选择其他目标盘立即开始。",
+    cloudTitle: "Google Drive 同步",
+    cloudUploading: (pending) => `后台上传中 · 剩余 ${pending} 个`,
+    cloudPaused: (pending) => `已暂停 · 剩余 ${pending} 个`,
+    cloudWaitingLocal: (pending) => `等待连接本地备份盘（待传 ${pending} 个）`,
+    cloudAuthRequired: "Google Drive 授权已失效，请重新连接",
+    cloudError: (failed) => `${failed} 个文件上传失败`,
+    cloudSynced: (done) => `已同步 ${done} 个文件`,
+    cloudOpenSettings: "云备份设置",
   },
   settings: {
     navAria: "设置分区",
-    pages: { general: "通用", backup: "备份", notifications: "通知", about: "关于" },
+    pages: { general: "通用", backup: "备份", cloud: "Google Drive", notifications: "通知", about: "关于" },
+    cloud: {
+      accountSection: "Google 账号",
+      notConnected: "尚未连接 Google Drive",
+      notConnectedSub: "连接后可在本地备份校验完成时，于后台自动上传到云端",
+      connectedAs: (who) => `已连接：${who}`,
+      connect: "连接 Google Drive",
+      connecting: "等待浏览器授权…",
+      disconnect: "断开连接",
+      quotaLabel: (used, total) => `已用 ${used} / 共 ${total}`,
+      scopeTitle: "最小权限原则（仅 drive.file）",
+      scopeBody: "Offload 仅申请 drive.file 权限，只能访问本应用自己创建的云端目录和已上传照片，无法查看、修改或删除您 Google Drive 中的其他文件。",
+      credentialsSection: "OAuth 客户端凭据",
+      credentialsHint: "在 Google Cloud Console 创建「桌面应用」OAuth 凭据并启用 Google Drive API，导入下载的 credentials.json 或手动填入 Client ID / Secret。",
+      credentialsToggle: "自定义 OAuth 凭据（高级）",
+      importJson: "导入 credentials.json…",
+      clientIdLabel: "Client ID",
+      clientSecretLabel: "Client Secret",
+      clientSecretPlaceholder: "Google 桌面应用 OAuth Secret",
+      syncSection: "自动同步规则",
+      enableAutoUpload: "本地备份后自动上传到 Google Drive",
+      enableAutoUploadSub: "本地烤卡与弹卡仍全速完成，照片随后在后台异步上传",
+      filterLabel: "上传文件范围",
+      filterSub: "默认只上传常规图片，可节省云端空间与上行带宽",
+      filters: {
+        photos_only: "仅常规图片（JPG / PNG / HEIC / TIFF）",
+        photos_and_raw: "所有照片（含 RAW 原片）",
+        all_media: "全部已备份文件（含视频）",
+      },
+      rootFolderLabel: "云端根目录名称",
+      rootFolderSub: "将在「我的云端硬盘」中自动创建此目录，并沿用本地的日期归档结构",
+      queueSection: "同步队列",
+      queueStats: (pending, done, failed) => `待上传 ${pending} · 已完成 ${done} · 失败 ${failed}`,
+      uploadingNow: (file, pct) => `正在上传 ${file}（${pct}%）`,
+      waitingLocalHint: "部分待上传文件位于当前未连接的外置盘上，接入目标盘后将自动继续。",
+      authRequiredHint: "授权已失效或未登录，请重新连接 Google Drive。",
+      idleHint: "所有队列文件已同步完成。",
+      pause: "暂停上传",
+      resume: "继续上传",
+      retryFailed: "重试失败项",
+      scanExisting: "补传本地已有备份",
+      scanExistingSub: "扫描当前备份目录，将符合规则且尚未同步的文件加入队列（云端同名同 MD5 文件会自动秒传跳过）",
+      scanExistingBtn: "立即扫描并同步",
+    },
     backup: {
       destinationSection: "目标",
       backupTo: "备份到",
@@ -654,10 +752,61 @@ const ja: Messages = {
     waitingSubtitle: "保存先を待機中",
     waitingTitle: (target) => `${target} が見つかりません（接続後に自動再開・未取り出し）`,
     waitingSub: "設定済みのドライブを接続するか、別の保存先を選択してください。",
+    cloudTitle: "Google ドライブ同期",
+    cloudUploading: (pending) => `バックグラウンド送信中 · 残り ${pending} 件`,
+    cloudPaused: (pending) => `一時停止中 · 残り ${pending} 件`,
+    cloudWaitingLocal: (pending) => `保存先ドライブの接続待ち（残り ${pending} 件）`,
+    cloudAuthRequired: "Google ドライブの認証が期限切れです",
+    cloudError: (failed) => `${failed} 件のアップロードに失敗`,
+    cloudSynced: (done) => `${done} 件を同期済み`,
+    cloudOpenSettings: "クラウド設定",
   },
   settings: {
     navAria: "設定メニュー",
-    pages: { general: "一般", backup: "バックアップ", notifications: "通知", about: "概要" },
+    pages: { general: "一般", backup: "バックアップ", cloud: "Google ドライブ", notifications: "通知", about: "概要" },
+    cloud: {
+      accountSection: "Google アカウント",
+      notConnected: "Google ドライブ未接続",
+      notConnectedSub: "接続するとローカル検証完了後にバックグラウンドで自動アップロードします",
+      connectedAs: (who) => `接続済み：${who}`,
+      connect: "Google ドライブに接続",
+      connecting: "ブラウザでの認証を待機中…",
+      disconnect: "接続を解除",
+      quotaLabel: (used, total) => `${used} / ${total} 使用中`,
+      scopeTitle: "最小権限（drive.file のみ）",
+      scopeBody: "Offload は drive.file 権限のみを要求します。Offload 自身が作成したフォルダと写真にのみアクセスでき、Google ドライブ内の他のファイルは閲覧・変更できません。",
+      credentialsSection: "OAuth クライアント認証情報",
+      credentialsHint: "Google Cloud Console でデスクトップアプリ用 OAuth 認証情報を作成し Google Drive API を有効にして、credentials.json を読み込むか手動で入力してください。",
+      credentialsToggle: "カスタム OAuth 認証情報（詳細）",
+      importJson: "credentials.json を読み込む…",
+      clientIdLabel: "Client ID",
+      clientSecretLabel: "Client Secret",
+      clientSecretPlaceholder: "Google デスクトップ OAuth シークレット",
+      syncSection: "自動同期ルール",
+      enableAutoUpload: "バックアップ後に Google ドライブへ自動アップロード",
+      enableAutoUploadSub: "カードのコピーと取り出しはこれまで通り高速に完了し、その後バックグラウンドで同期します",
+      filterLabel: "アップロード対象",
+      filterSub: "既定では通常画像のみを同期し、容量と帯域を節約します",
+      filters: {
+        photos_only: "通常の画像のみ（JPG / PNG / HEIC / TIFF）",
+        photos_and_raw: "すべての写真（RAW を含む）",
+        all_media: "すべてのバックアップファイル（動画を含む）",
+      },
+      rootFolderLabel: "クラウド上のルートフォルダ名",
+      rootFolderSub: "マイドライブ直下に自動作成し、ローカルと同じ日付フォルダ構成を保ちます",
+      queueSection: "同期キュー",
+      queueStats: (pending, done, failed) => `待機中 ${pending} · 完了 ${done} · 失敗 ${failed}`,
+      uploadingNow: (file, pct) => `${file} をアップロード中（${pct}%）`,
+      waitingLocalHint: "一部の待機ファイルがある外付けドライブが未接続です。接続すると自動で再開します。",
+      authRequiredHint: "認証が切れているか未接続です。Google ドライブに再接続してください。",
+      idleHint: "キュー内のファイルはすべて同期済みです。",
+      pause: "一時停止",
+      resume: "再開",
+      retryFailed: "失敗を再試行",
+      scanExisting: "既存のローカルバックアップを補完同期",
+      scanExistingSub: "現在の保存先フォルダを走査し、未同期の対象ファイルをキューに追加します（同一 MD5 のファイルは重複送信しません）",
+      scanExistingBtn: "今すぐ走査して同期",
+    },
     backup: {
       destinationSection: "保存先",
       backupTo: "バックアップ先",
@@ -926,10 +1075,61 @@ const en: Messages = {
     waitingSubtitle: "Waiting",
     waitingTitle: (target) => `${target} is not connected`,
     waitingSub: "Backup will resume automatically when connected. Card not ejected.",
+    cloudTitle: "Google Drive Sync",
+    cloudUploading: (pending) => `Uploading in background · ${pending} left`,
+    cloudPaused: (pending) => `Paused · ${pending} left`,
+    cloudWaitingLocal: (pending) => `Waiting for backup drive (${pending} queued)`,
+    cloudAuthRequired: "Google Drive sign-in expired",
+    cloudError: (failed) => `${failed} upload${failed === 1 ? "" : "s"} failed`,
+    cloudSynced: (done) => `${done} file${done === 1 ? "" : "s"} synced`,
+    cloudOpenSettings: "Cloud settings",
   },
   settings: {
     navAria: "Settings sections",
-    pages: { general: "General", backup: "Backup", notifications: "Notifications", about: "About" },
+    pages: { general: "General", backup: "Backup", cloud: "Google Drive", notifications: "Notifications", about: "About" },
+    cloud: {
+      accountSection: "Google Account",
+      notConnected: "Not connected to Google Drive",
+      notConnectedSub: "Connect to upload backed-up photos in the background after local verification",
+      connectedAs: (who) => `Connected: ${who}`,
+      connect: "Connect Google Drive",
+      connecting: "Waiting for browser authorization…",
+      disconnect: "Disconnect",
+      quotaLabel: (used, total) => `${used} of ${total} used`,
+      scopeTitle: "Least-privilege access (drive.file only)",
+      scopeBody: "Offload only requests the drive.file scope. It can only access folders and files it creates itself and cannot read, modify, or delete any other files in your Google Drive.",
+      credentialsSection: "OAuth Client Credentials",
+      credentialsHint: "Create a Desktop App OAuth client in Google Cloud Console with Google Drive API enabled, then import credentials.json or enter the Client ID & Secret below.",
+      credentialsToggle: "Custom OAuth credentials (Advanced)",
+      importJson: "Import credentials.json…",
+      clientIdLabel: "Client ID",
+      clientSecretLabel: "Client Secret",
+      clientSecretPlaceholder: "Google Desktop OAuth client secret",
+      syncSection: "Automatic Sync",
+      enableAutoUpload: "Automatically upload to Google Drive after backup",
+      enableAutoUploadSub: "Card offload and ejection stay full-speed; files upload asynchronously afterward",
+      filterLabel: "Files to upload",
+      filterSub: "Defaults to standard photos to save Drive storage and upload bandwidth",
+      filters: {
+        photos_only: "Standard photos only (JPG / PNG / HEIC / TIFF)",
+        photos_and_raw: "All photos (including RAW)",
+        all_media: "All backed-up files (including videos)",
+      },
+      rootFolderLabel: "Drive root folder name",
+      rootFolderSub: "Created automatically in My Drive, mirroring your local folder layout",
+      queueSection: "Sync Queue",
+      queueStats: (pending, done, failed) => `${pending} pending · ${done} done · ${failed} failed`,
+      uploadingNow: (file, pct) => `Uploading ${file} (${pct}%)`,
+      waitingLocalHint: "Some queued files are on a disconnected drive. Upload will resume when reconnected.",
+      authRequiredHint: "Authorization expired or missing. Please reconnect Google Drive.",
+      idleHint: "All queued files are synced.",
+      pause: "Pause",
+      resume: "Resume",
+      retryFailed: "Retry Failed",
+      scanExisting: "Backfill existing local backups",
+      scanExistingSub: "Scan the backup destination and enqueue matching files not yet uploaded (identical MD5 files are skipped automatically)",
+      scanExistingBtn: "Scan & Sync Now",
+    },
     backup: {
       destinationSection: "Destination",
       backupTo: "Back up to",

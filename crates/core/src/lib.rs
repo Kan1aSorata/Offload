@@ -5,6 +5,7 @@
 pub mod config;
 pub mod copier;
 pub mod detector;
+pub mod gdrive;
 pub mod i18n;
 pub mod job;
 pub mod layout;
@@ -14,7 +15,8 @@ pub mod platform;
 pub mod progress;
 pub mod service;
 
-pub use config::{Config, FolderLayout, PopoverDensity};
+pub use config::{CloudUploadFilter, Config, FolderLayout, GoogleDriveConfig, PopoverDensity};
+pub use gdrive::{CloudCommand, CloudProgress, CloudSnapshot, CloudState, DriveAbout};
 pub use i18n::{Language, Locale};
 pub use job::{Command, Job, Notice};
 pub use layout::{FolderTemplate, TemplateError};

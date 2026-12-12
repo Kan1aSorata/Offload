@@ -27,6 +27,22 @@ CREATE TABLE IF NOT EXISTS jobs (
   status TEXT, copied INTEGER, skipped INTEGER, bytes INTEGER, error TEXT,
   card_name TEXT, dest_dir TEXT
 );
+CREATE TABLE IF NOT EXISTS cloud_uploads (
+  id          INTEGER PRIMARY KEY,
+  provider    TEXT    NOT NULL,
+  local_path  TEXT    NOT NULL,
+  remote_path TEXT    NOT NULL,
+  size        INTEGER NOT NULL,
+  status      TEXT    NOT NULL,   -- pending | uploading | done | failed
+  remote_id   TEXT,
+  remote_md5  TEXT,
+  error       TEXT,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  UNIQUE(provider, local_path)
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_uploads_status ON cloud_uploads(provider, status, id);
 ";
 
 pub struct Manifest {
@@ -56,6 +72,31 @@ pub struct JobRow {
     pub bytes: u64,
     pub error: Option<String>,
     pub dest_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CloudUploadRow {
+    pub id: i64,
+    pub provider: String,
+    pub local_path: PathBuf,
+    pub remote_path: String,
+    pub size: u64,
+    pub status: String,
+    pub remote_id: Option<String>,
+    pub remote_md5: Option<String>,
+    pub error: Option<String>,
+    pub attempts: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CloudUploadStats {
+    pub pending: u32,
+    pub uploading: u32,
+    pub done: u32,
+    pub failed: u32,
+    pub pending_bytes: u64,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -280,6 +321,180 @@ impl Manifest {
     pub fn file_count(&self) -> Result<u64> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))? as u64)
     }
+
+    // —— 云端同步队列 ——
+
+    /// 入队一个待上传文件；若同路径且大小一致且已上传完成，或已在队列中，则返回 Ok(false)。
+    pub fn enqueue_cloud_upload(
+        &self,
+        provider: &str,
+        local_path: &Path,
+        remote_path: &str,
+        size: u64,
+    ) -> Result<bool> {
+        let lp = local_path.to_string_lossy();
+        let existing: Option<(i64, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, status, size FROM cloud_uploads WHERE provider=?1 AND local_path=?2",
+                params![provider, lp.as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let now = unix_now();
+        match existing {
+            Some((_, status, old_size)) if status == "done" && old_size as u64 == size => Ok(false),
+            Some((_, status, _)) if status == "pending" || status == "uploading" => Ok(false),
+            Some((id, _, _)) => {
+                self.conn.execute(
+                    "UPDATE cloud_uploads
+                     SET remote_path=?2, size=?3, status='pending', error=NULL, updated_at=?4
+                     WHERE id=?1",
+                    params![id, remote_path, size as i64, now],
+                )?;
+                Ok(true)
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO cloud_uploads (provider, local_path, remote_path, size, status, attempts, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5, ?5)",
+                    params![provider, lp.as_ref(), remote_path, size as i64, now],
+                )?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// 进程异常中断后恢复上次处于 uploading 状态的记录
+    pub fn reset_interrupted_cloud_uploads(&self, provider: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE cloud_uploads SET status='pending', updated_at=?2 WHERE provider=?1 AND status='uploading'",
+            params![provider, unix_now()],
+        )?)
+    }
+
+    /// 取出下一条待上传记录，跳过 `exclude_ids`（例如本地盘暂时拔出导致文件不可访问）
+    pub fn next_pending_cloud_upload(&self, provider: &str, exclude_ids: &[i64]) -> Result<Option<CloudUploadRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, provider, local_path, remote_path, size, status, remote_id, remote_md5, error, attempts, created_at, updated_at
+             FROM cloud_uploads
+             WHERE provider=?1 AND status='pending'
+             ORDER BY id ASC",
+        )?;
+        let rows = st.query_map([provider], Self::map_cloud_row)?;
+        for row in rows {
+            let r = row?;
+            if !exclude_ids.contains(&r.id) {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn mark_cloud_uploading(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE cloud_uploads SET status='uploading', attempts=attempts+1, error=NULL, updated_at=?2 WHERE id=?1",
+            params![id, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_cloud_done(&self, id: i64, remote_id: &str, remote_md5: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE cloud_uploads SET status='done', remote_id=?2, remote_md5=?3, error=NULL, updated_at=?4 WHERE id=?1",
+            params![id, remote_id, remote_md5, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_cloud_failed(&self, id: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE cloud_uploads SET status='failed', error=?2, updated_at=?3 WHERE id=?1",
+            params![id, error, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    /// 把正在上传但被暂停/取消/本地盘断开的条目退回 pending，不记失败
+    pub fn mark_cloud_pending(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE cloud_uploads SET status='pending', updated_at=?2 WHERE id=?1",
+            params![id, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn retry_failed_cloud_uploads(&self, provider: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE cloud_uploads SET status='pending', error=NULL, updated_at=?2 WHERE provider=?1 AND status='failed'",
+            params![provider, unix_now()],
+        )?)
+    }
+
+    pub fn clear_cloud_uploads(&self, provider: &str) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM cloud_uploads WHERE provider=?1", [provider])?)
+    }
+
+    pub fn cloud_upload_stats(&self, provider: &str) -> Result<CloudUploadStats> {
+        let mut st = self.conn.prepare(
+            "SELECT status, COUNT(*), COALESCE(SUM(size), 0)
+             FROM cloud_uploads
+             WHERE provider=?1
+             GROUP BY status",
+        )?;
+        let mut stats = CloudUploadStats::default();
+        let rows = st.query_map([provider], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, i64>(2)? as u64))
+        })?;
+        for row in rows {
+            let (status, count, bytes) = row?;
+            match status.as_str() {
+                "pending" => {
+                    stats.pending = count;
+                    stats.pending_bytes += bytes;
+                }
+                "uploading" => {
+                    stats.uploading = count;
+                    stats.pending_bytes += bytes;
+                }
+                "done" => stats.done = count,
+                "failed" => stats.failed = count,
+                _ => {}
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn recent_cloud_uploads(&self, provider: &str, limit: u32) -> Result<Vec<CloudUploadRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, provider, local_path, remote_path, size, status, remote_id, remote_md5, error, attempts, created_at, updated_at
+             FROM cloud_uploads
+             WHERE provider=?1
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = st
+            .query_map(params![provider, limit], Self::map_cloud_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn map_cloud_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CloudUploadRow> {
+        Ok(CloudUploadRow {
+            id: r.get(0)?,
+            provider: r.get(1)?,
+            local_path: PathBuf::from(r.get::<_, String>(2)?),
+            remote_path: r.get(3)?,
+            size: r.get::<_, i64>(4)? as u64,
+            status: r.get(5)?,
+            remote_id: r.get(6)?,
+            remote_md5: r.get(7)?,
+            error: r.get(8)?,
+            attempts: r.get::<_, Option<u32>>(9)?.unwrap_or(0),
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -355,5 +570,41 @@ mod tests {
         let ro = Manifest::open_readonly(&path).unwrap();
         assert_eq!(ro.recent_jobs(5).unwrap().len(), 1);
         assert_eq!(ro.file_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn cloud_upload_queue_lifecycle() {
+        let m = Manifest::open_in_memory().unwrap();
+        let p = "google_drive";
+        let f1 = PathBuf::from("/t/2026/10/20/IMG_1.JPG");
+        let f2 = PathBuf::from("/t/2026/10/20/IMG_2.JPG");
+
+        assert!(m.enqueue_cloud_upload(p, &f1, "2026/10/20/IMG_1.JPG", 1000).unwrap());
+        // 已在队列中不重复入队
+        assert!(!m.enqueue_cloud_upload(p, &f1, "2026/10/20/IMG_1.JPG", 1000).unwrap());
+        assert!(m.enqueue_cloud_upload(p, &f2, "2026/10/20/IMG_2.JPG", 2000).unwrap());
+
+        let stats = m.cloud_upload_stats(p).unwrap();
+        assert_eq!(stats.pending, 2);
+        assert_eq!(stats.pending_bytes, 3000);
+
+        let row1 = m.next_pending_cloud_upload(p, &[]).unwrap().unwrap();
+        assert_eq!(row1.local_path, f1);
+        // 排除 row1 后拿到 row2
+        let row2 = m.next_pending_cloud_upload(p, &[row1.id]).unwrap().unwrap();
+        assert_eq!(row2.local_path, f2);
+
+        m.mark_cloud_uploading(row1.id).unwrap();
+        assert_eq!(m.reset_interrupted_cloud_uploads(p).unwrap(), 1);
+        m.mark_cloud_uploading(row1.id).unwrap();
+        m.mark_cloud_done(row1.id, "drive-file-1", Some("abc123")).unwrap();
+        // 已 done 且大小一致不重复入队
+        assert!(!m.enqueue_cloud_upload(p, &f1, "2026/10/20/IMG_1.JPG", 1000).unwrap());
+
+        m.mark_cloud_uploading(row2.id).unwrap();
+        m.mark_cloud_failed(row2.id, "network timeout").unwrap();
+        assert_eq!(m.cloud_upload_stats(p).unwrap().failed, 1);
+        assert_eq!(m.retry_failed_cloud_uploads(p).unwrap(), 1);
+        assert_eq!(m.cloud_upload_stats(p).unwrap().pending, 1);
     }
 }

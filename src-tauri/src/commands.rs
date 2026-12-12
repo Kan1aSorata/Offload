@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use offload_core::manifest::{self, JobRow};
+use offload_core::gdrive::{self, CloudSnapshot, DriveAbout};
+use offload_core::manifest::{self, CloudUploadRow, JobRow};
 use offload_core::platform::{self, VolumeInfo};
-use offload_core::{Command, Config, FailReason, Locale, Snapshot};
+use offload_core::{Command, Config, FailReason, GoogleDriveConfig, Locale, Snapshot};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
@@ -376,4 +377,159 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> CmdResult<A
 #[tauri::command]
 pub fn quit(app: AppHandle) {
     app.exit(0);
+}
+
+// —— Google Drive 云端同步 ——
+
+#[derive(Serialize)]
+pub struct CloudAccountStatus {
+    pub connected: bool,
+    pub has_builtin_credentials: bool,
+    pub has_credentials: bool,
+    pub scope: &'static str,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub quota_limit: Option<u64>,
+    pub quota_usage: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct CloudConnectResult {
+    pub config: Config,
+    pub status: CloudAccountStatus,
+}
+
+#[tauri::command]
+pub fn get_cloud_state(state: State<AppState>) -> CloudSnapshot {
+    state.service.cloud_snapshot()
+}
+
+#[tauri::command]
+pub async fn gdrive_status(state: State<'_, AppState>) -> CmdResult<CloudAccountStatus> {
+    let cfg = state.service.config();
+    let store = state.service.token_store();
+    let has_token = store.load().ok().flatten().is_some();
+    let about: DriveAbout = if has_token {
+        gdrive::fetch_account_about(&cfg.gdrive, store).await.unwrap_or_default()
+    } else {
+        DriveAbout::default()
+    };
+    Ok(CloudAccountStatus {
+        connected: has_token,
+        has_builtin_credentials: GoogleDriveConfig::has_builtin_credentials(),
+        has_credentials: cfg.gdrive.has_credentials(),
+        scope: gdrive::DRIVE_FILE_SCOPE,
+        email: about.email.or(cfg.gdrive.account_email),
+        display_name: about.display_name.or(cfg.gdrive.account_name),
+        quota_limit: about.quota_limit,
+        quota_usage: about.quota_usage,
+    })
+}
+
+#[tauri::command]
+pub async fn gdrive_connect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<CloudConnectResult> {
+    let cfg = state.service.config();
+    let locale = cfg.locale();
+    let store = state.service.token_store();
+    let opener_app = app.clone();
+
+    let about = gdrive::connect_account(&cfg.gdrive, store, locale, move |url| {
+        opener_app.opener().open_url(url, None::<&str>).map_err(|e| anyhow::anyhow!("{e}"))
+    })
+    .await
+    .map_err(err)?;
+
+    let mut next = state.service.config();
+    next.gdrive.enabled = true;
+    next.gdrive.account_email = about.email.clone().or(next.gdrive.account_email);
+    next.gdrive.account_name = about.display_name.clone().or(next.gdrive.account_name);
+    next.gdrive.root_folder_id = None;
+    let saved = apply_config(&app, &state, next)?;
+    state.service.cloud_notify_changed();
+
+    let status = CloudAccountStatus {
+        connected: true,
+        has_builtin_credentials: GoogleDriveConfig::has_builtin_credentials(),
+        has_credentials: saved.gdrive.has_credentials(),
+        scope: gdrive::DRIVE_FILE_SCOPE,
+        email: saved.gdrive.account_email.clone(),
+        display_name: saved.gdrive.account_name.clone(),
+        quota_limit: about.quota_limit,
+        quota_usage: about.quota_usage,
+    };
+    Ok(CloudConnectResult { config: saved, status })
+}
+
+#[tauri::command]
+pub async fn gdrive_disconnect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Config> {
+    let store = state.service.token_store();
+    state.service.cloud_disconnect();
+    gdrive::revoke_stored_token(store).await;
+
+    let mut next = state.service.config();
+    next.gdrive.enabled = false;
+    next.gdrive.account_email = None;
+    next.gdrive.account_name = None;
+    next.gdrive.root_folder_id = None;
+    apply_config(&app, &state, next)
+}
+
+#[tauri::command]
+pub async fn gdrive_import_credentials(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<Config>> {
+    let cfg = state.service.config();
+    let title = match cfg.locale() {
+        Locale::Zh => "选择 Google OAuth 凭据文件（credentials.json）",
+        Locale::Ja => "Google OAuth 認証情報ファイル（credentials.json）を選択",
+        Locale::En => "Choose Google OAuth Credentials (credentials.json)",
+    };
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .add_filter("JSON", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(err)?;
+    let raw = std::fs::read_to_string(&path).map_err(err)?;
+    let creds = gdrive::parse_credentials_json(&raw).map_err(err)?;
+
+    let mut next = state.service.config();
+    next.gdrive.client_id = Some(creds.client_id);
+    next.gdrive.client_secret = creds.client_secret;
+    apply_config(&app, &state, next).map(Some)
+}
+
+#[tauri::command]
+pub fn cloud_pause(state: State<AppState>) {
+    state.service.cloud_pause();
+}
+
+#[tauri::command]
+pub fn cloud_resume(state: State<AppState>) {
+    state.service.cloud_resume();
+}
+
+#[tauri::command]
+pub fn cloud_retry(state: State<AppState>) {
+    state.service.cloud_retry();
+}
+
+#[tauri::command]
+pub fn cloud_scan_local(state: State<AppState>) {
+    state.service.cloud_scan_local();
+}
+
+#[tauri::command]
+pub async fn recent_cloud_uploads(state: State<'_, AppState>, limit: Option<u32>) -> CmdResult<Vec<CloudUploadRow>> {
+    let path = state.service.manifest_path();
+    let lim = limit.unwrap_or(20);
+    tauri::async_runtime::spawn_blocking(move || {
+        manifest::Manifest::open_readonly(&path)
+            .and_then(|m| m.recent_cloud_uploads(gdrive::PROVIDER, lim))
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(err)
 }

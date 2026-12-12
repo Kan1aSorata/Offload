@@ -190,7 +190,19 @@ cargo run -p offload-cli -- backup /Volumes/EOS_DIGITAL "/Volumes/Photos SSD/Car
 | 内容 | 路径 |
 | --- | --- |
 | 配置 | `~/Library/Application Support/app.offload.desktop/settings.json` |
-| 增量记录 | `~/Library/Application Support/Offload/manifest.db` |
+| 增量记录与云端上传队列 | `~/Library/Application Support/Offload/manifest.db` |
+| Google Drive OAuth Token | macOS 钥匙串（`app.offload.desktop.gdrive`），不可用时回退至 `~/Library/Application Support/Offload/gdrive-token.json`（`0600`） |
+
+## Google Drive 联动配置
+
+Offload 原生集成了 Google Drive API v3（`crates/core/src/gdrive/`），**严格仅申请 `https://www.googleapis.com/auth/drive.file` 单一权限**（无需 CASA 审计），只能访问本应用创建的云端目录和照片。
+
+1. 在 Google Cloud Console 创建项目并启用 **Google Drive API**
+2. 配置 OAuth 同意屏幕，添加 Scope `https://www.googleapis.com/auth/drive.file`
+3. 在「凭据」中创建一个 **桌面应用（Desktop app）** OAuth 2.0 客户端 ID，下载 `credentials.json`
+4. 使用方式（二选一）：
+   - **运行时导入**：打开 Offload「设置 › Google Drive」，点击「导入 credentials.json…」或手动填入 Client ID / Client Secret，再点「连接 Google Drive」即可通过浏览器完成授权
+   - **编译期内嵌（适合打包发布）**：构建时设置环境变量 `OFFLOAD_GDRIVE_CLIENT_ID` 与 `OFFLOAD_GDRIVE_CLIENT_SECRET`
 
 ## 权限与已知事项
 

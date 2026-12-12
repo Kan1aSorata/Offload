@@ -7,7 +7,7 @@ mod tray;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use offload_core::{manifest, Notice, Service, Snapshot};
+use offload_core::{manifest, CloudSnapshot, Notice, Service, Snapshot};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
@@ -61,6 +61,7 @@ pub fn run() {
             tray::create(app.handle(), cfg.locale())?;
             spawn_notice_forwarder(app.handle().clone(), notice_rx);
             spawn_progress_pump(app.handle().clone());
+            spawn_cloud_progress_pump(app.handle().clone());
             wire_windows(app.handle());
 
             if !cfg.onboarded {
@@ -91,6 +92,16 @@ pub fn run() {
             commands::hide_popover,
             commands::app_info,
             commands::quit,
+            commands::get_cloud_state,
+            commands::gdrive_status,
+            commands::gdrive_connect,
+            commands::gdrive_disconnect,
+            commands::gdrive_import_credentials,
+            commands::cloud_pause,
+            commands::cloud_resume,
+            commands::cloud_retry,
+            commands::cloud_scan_local,
+            commands::recent_cloud_uploads,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Offload");
@@ -192,6 +203,38 @@ fn spawn_progress_pump(app: tauri::AppHandle) {
             }
         })
         .expect("spawn progress thread");
+}
+
+/// 后台云端上传进度推送：上传中按 4 Hz 采样，空闲时零唤醒阻塞
+fn spawn_cloud_progress_pump(app: tauri::AppHandle) {
+    std::thread::Builder::new()
+        .name("cloud-progress-pump".into())
+        .spawn(move || {
+            let progress = app.state::<AppState>().service.cloud_progress.clone();
+            let mut last_snap: Option<CloudSnapshot> = None;
+            let (mut ver, mut snap) = progress.snapshot_versioned();
+
+            loop {
+                if last_snap.as_ref() != Some(&snap) {
+                    emit_visible(&app, "cloud-progress", &snap);
+                    last_snap = Some(snap.clone());
+                }
+
+                if snap.state.is_active() && !snap.paused {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if progress.is_stopped() {
+                        break;
+                    }
+                    (ver, snap) = progress.snapshot_versioned();
+                } else {
+                    let Some(next) = progress.wait_change(ver) else {
+                        break;
+                    };
+                    (ver, snap) = next;
+                }
+            }
+        })
+        .expect("spawn cloud progress thread");
 }
 
 fn wire_windows(app: &tauri::AppHandle) {

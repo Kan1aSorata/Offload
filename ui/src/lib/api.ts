@@ -58,6 +58,18 @@ export type FolderLayout = "date" | "camera" | "card" | "date_camera" | "date_ca
 export type PopoverDensity = "compact" | "standard" | "detailed";
 export type Locale = "zh" | "ja" | "en";
 export type Language = "auto" | Locale;
+export type CloudUploadFilter = "photos_only" | "photos_and_raw" | "all_media";
+
+export interface GoogleDriveConfig {
+  enabled: boolean;
+  root_folder_name: string;
+  root_folder_id: string | null;
+  filter: CloudUploadFilter;
+  client_id: string | null;
+  client_secret: string | null;
+  account_email: string | null;
+  account_name: string | null;
+}
 
 export interface Config {
   target_path: string | null;
@@ -76,6 +88,58 @@ export interface Config {
   notify_finish: boolean;
   onboarded: boolean;
   language: Language;
+  gdrive: GoogleDriveConfig;
+}
+
+export type CloudState = "disabled" | "idle" | "uploading" | "paused" | "waiting_local" | "auth_required" | "error";
+
+export interface CloudSnapshot {
+  state: CloudState;
+  enabled: boolean;
+  connected: boolean;
+  paused: boolean;
+  account_email: string | null;
+  account_name: string | null;
+  current_file: string | null;
+  file_bytes_done: number;
+  file_bytes_total: number;
+  pending_count: number;
+  done_count: number;
+  failed_count: number;
+  pending_bytes: number;
+  speed_bps: number;
+  last_error: string | null;
+}
+
+export interface CloudAccountStatus {
+  connected: boolean;
+  has_builtin_credentials: boolean;
+  has_credentials: boolean;
+  scope: string;
+  email: string | null;
+  display_name: string | null;
+  quota_limit: number | null;
+  quota_usage: number | null;
+}
+
+export interface CloudConnectResult {
+  config: Config;
+  status: CloudAccountStatus;
+}
+
+export interface CloudUploadRow {
+  id: number;
+  provider: string;
+  local_path: string;
+  remote_path: string;
+  size: number;
+  status: string;
+  remote_id: string | null;
+  remote_md5: string | null;
+  error: string | null;
+  attempts: number;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface TargetStatus {
@@ -151,6 +215,16 @@ export const api = {
   hidePopover: () => invoke<void>("hide_popover"),
   appInfo: () => invoke<AppInfo>("app_info"),
   quit: () => invoke<void>("quit"),
+  getCloudState: () => invoke<CloudSnapshot>("get_cloud_state"),
+  gdriveStatus: () => invoke<CloudAccountStatus>("gdrive_status"),
+  gdriveConnect: () => invoke<CloudConnectResult>("gdrive_connect"),
+  gdriveDisconnect: () => invoke<Config>("gdrive_disconnect"),
+  gdriveImportCredentials: () => invoke<Config | null>("gdrive_import_credentials"),
+  cloudPause: () => invoke<void>("cloud_pause"),
+  cloudResume: () => invoke<void>("cloud_resume"),
+  cloudRetry: () => invoke<void>("cloud_retry"),
+  cloudScanLocal: () => invoke<void>("cloud_scan_local"),
+  recentCloudUploads: (limit = 20) => invoke<CloudUploadRow[]>("recent_cloud_uploads", { limit }),
 };
 
 export function on<T>(event: string, cb: (payload: T) => void): Promise<UnlistenFn> {

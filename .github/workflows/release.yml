@@ -73,6 +73,9 @@ jobs:
           security find-identity -v -p codesigning "$keychain"
 
       - name: Build and sign Universal Offload.app
+        env:
+          OFFLOAD_GDRIVE_CLIENT_ID: ${{ secrets.OFFLOAD_GDRIVE_CLIENT_ID }}
+          OFFLOAD_GDRIVE_CLIENT_SECRET: ${{ secrets.OFFLOAD_GDRIVE_CLIENT_SECRET }}
         run: pnpm tauri build --target universal-apple-darwin --bundles app
 
       - name: Write notarization key
@@ -163,6 +166,9 @@ jobs:
 
       - name: Build Offload-Setup.exe (NSIS)
         shell: pwsh
+        env:
+          OFFLOAD_GDRIVE_CLIENT_ID: ${{ secrets.OFFLOAD_GDRIVE_CLIENT_ID }}
+          OFFLOAD_GDRIVE_CLIENT_SECRET: ${{ secrets.OFFLOAD_GDRIVE_CLIENT_SECRET }}
         run: |
           pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -10,6 +10,7 @@
     shortPath,
     percent,
     type Snapshot,
+    type CloudSnapshot,
     type Config,
     type TargetStatus,
     type JobRow,
@@ -20,6 +21,7 @@
   import Ring from "./lib/Ring.svelte";
 
   let snap = $state<Snapshot | null>(null);
+  let cloud = $state<CloudSnapshot | null>(null);
   let cfg = $state<Config | null>(null);
   let systemLocale = $state<Locale>(detectBrowserLocale());
   let target = $state<TargetStatus | null>(null);
@@ -36,18 +38,20 @@
   });
 
   async function refresh() {
-    const [s, c, t, jobs, sys] = await Promise.all([
+    const [s, c, t, jobs, sys, cs] = await Promise.all([
       api.getState(),
       api.getSettings(),
       api.targetStatus(),
       api.recentJobs(1),
       api.getSystemLocale(),
+      api.getCloudState(),
     ]);
     snap = s;
     prevState = s.state;
     cfg = c;
     target = t;
     lastJob = jobs[0] ?? null;
+    cloud = cs;
     if (sys) systemLocale = sys;
   }
 
@@ -70,6 +74,9 @@
           api.targetStatus().then((t) => (target = t));
           if (s.state === "idle") api.recentJobs(1).then((j) => (lastJob = j[0] ?? null));
         }
+      }),
+      on<CloudSnapshot>("cloud-progress", (cs) => {
+        cloud = cs;
       }),
       on<Config>("settings-changed", (c) => {
         cfg = c;
@@ -148,6 +155,36 @@
     const c = await api.pickTargetFolder();
     if (c && phase === "failed") await api.retry();
   }
+
+  let showCloudBar = $derived(
+    !!cloud &&
+      cloud.enabled &&
+      (cloud.state === "uploading" ||
+        cloud.state === "paused" ||
+        cloud.state === "waiting_local" ||
+        cloud.state === "auth_required" ||
+        cloud.state === "error" ||
+        (phase === "idle" && cloud.connected && cloud.done_count > 0)),
+  );
+  let cloudPct = $derived(cloud ? percent(cloud.file_bytes_done, cloud.file_bytes_total) : 0);
+  let cloudSpeed = $derived(fmtSpeed(cloud?.speed_bps ?? 0));
+  let cloudSubtitle = $derived.by(() => {
+    if (!cloud) return "";
+    switch (cloud.state) {
+      case "uploading":
+        return m.popover.cloudUploading(cloud.pending_count);
+      case "paused":
+        return m.popover.cloudPaused(cloud.pending_count);
+      case "waiting_local":
+        return m.popover.cloudWaitingLocal(cloud.pending_count);
+      case "auth_required":
+        return m.popover.cloudAuthRequired;
+      case "error":
+        return m.popover.cloudError(cloud.failed_count || 1);
+      default:
+        return m.popover.cloudSynced(cloud.done_count);
+    }
+  });
 </script>
 
 <div class="panel" bind:this={panel}>
@@ -465,6 +502,53 @@
     </div>
     <div class="footer caption muted">{m.popover.footerOriginalsSafe}</div>
   {/if}
+
+  {#if showCloudBar && cloud}
+    <div class="cloud-card">
+      <div class="cloud-head">
+        <div
+          class="cloud-icon"
+          class:tone-ok={cloud.state === "idle"}
+          class:tone-ac={cloud.state === "uploading" || cloud.state === "paused"}
+          class:tone-wn={cloud.state === "waiting_local"}
+          class:tone-dg={cloud.state === "error" || cloud.state === "auth_required"}
+        >
+          <Icon
+            name={cloud.state === "idle" ? "cloud-check" : cloud.state === "error" || cloud.state === "auth_required" ? "cloud-alert" : "cloud"}
+            size={16}
+          />
+        </div>
+        <div class="grow">
+          <div class="small h">{m.popover.cloudTitle}</div>
+          <div class="caption muted ellipsis">{cloudSubtitle}</div>
+        </div>
+        {#if cloud.state === "uploading"}
+          <button class="cloud-btn" aria-label={m.settings.cloud.pause} onclick={() => api.cloudPause()}>
+            <Icon name="pause" size={14} />
+          </button>
+        {:else if cloud.state === "paused"}
+          <button class="cloud-btn" aria-label={m.settings.cloud.resume} onclick={() => api.cloudResume()}>
+            <Icon name="play" size={14} />
+          </button>
+        {:else if cloud.state === "error"}
+          <button class="cloud-btn" aria-label={m.common.retry} onclick={() => api.cloudRetry()}>
+            <Icon name="refresh" size={14} />
+          </button>
+        {:else if cloud.state === "auth_required"}
+          <button class="btn sm text" onclick={() => api.openSettings("cloud")}>{m.popover.cloudOpenSettings}</button>
+        {/if}
+      </div>
+      {#if cloud.state === "uploading" && cloud.current_file}
+        <div class="cloud-meta">
+          <span class="mono caption muted ellipsis">{cloud.current_file}</span>
+          <span class="caption muted num">
+            {cloudPct}%{#if cloud.speed_bps > 0} · {cloudSpeed.value} {cloudSpeed.unit}{/if}
+          </span>
+        </div>
+        <div class="file-bar"><div style:width="{cloudPct}%"></div></div>
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -609,5 +693,49 @@
   .dot.off {
     background: transparent;
     border: 1.5px solid var(--wn);
+  }
+  .cloud-card {
+    background: var(--s2);
+    border-radius: var(--r-lg);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .cloud-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .cloud-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--r-sm);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .cloud-btn {
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .cloud-btn:hover {
+    background: var(--s3);
+  }
+  .cloud-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
   }
 </style>
