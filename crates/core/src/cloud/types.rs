@@ -147,6 +147,7 @@ pub enum CloudState {
     Idle,
     Uploading,
     Paused,
+    WaitingSchedule,
     WaitingLocal,
     AuthRequired,
     Error,
@@ -287,6 +288,8 @@ pub enum CloudCommand {
     ConfigChanged,
     RetryFailed,
     ScanLocalTarget,
+    /// 忽略一次闲时上传限制，立即上传当前待传队列直到清空
+    UploadNow,
     Disconnect,
     Shutdown,
 }
@@ -313,6 +316,7 @@ pub struct CloudProgress {
     inner: Mutex<ProgressInner>,
     changed: Condvar,
     paused: AtomicBool,
+    schedule_paused: AtomicBool,
     cancel: AtomicBool,
     on_change: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -336,6 +340,7 @@ impl CloudProgress {
             }),
             changed: Condvar::new(),
             paused: AtomicBool::new(false),
+            schedule_paused: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             on_change: None,
         }
@@ -473,6 +478,14 @@ impl CloudProgress {
         self.paused.load(Ordering::Relaxed)
     }
 
+    pub fn set_schedule_paused(&self, paused: bool) {
+        self.schedule_paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_schedule_paused(&self) -> bool {
+        self.schedule_paused.load(Ordering::Relaxed)
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.changed.notify_all();
@@ -489,7 +502,7 @@ impl CloudProgress {
     pub fn control_signal(&self) -> super::error::ControlSignal {
         if self.is_cancelled() || self.is_stopped() {
             super::error::ControlSignal::Cancel
-        } else if self.is_paused() {
+        } else if self.is_paused() || self.is_schedule_paused() {
             super::error::ControlSignal::Pause
         } else {
             super::error::ControlSignal::Continue

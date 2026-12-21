@@ -9,6 +9,7 @@
     type BaiduPanConfig,
     type CloudAccountStatus,
     type CloudProviderId,
+    type CloudScheduleConfig,
     type CloudSnapshot,
     type CloudUploadFilter,
     type Config,
@@ -175,6 +176,46 @@
     const next: Config = { ...cfg, cloud: { ...cfg.cloud, dropbox: { ...cfg.cloud.dropbox, ...patch } } };
     debounce ? saveDebounced(next) : saveConfig(next);
   }
+
+  function currentSchedule(): CloudScheduleConfig {
+    return (
+      cfg.cloud.schedule ?? {
+        enabled: false,
+        time_window_enabled: true,
+        start_minute: 23 * 60,
+        end_minute: 7 * 60,
+        only_when_system_idle: false,
+        idle_minutes: 10,
+        pause_during_card_backup: true,
+      }
+    );
+  }
+
+  function updateSchedule(patch: Partial<CloudScheduleConfig>) {
+    const next: Config = { ...cfg, cloud: { ...cfg.cloud, schedule: { ...currentSchedule(), ...patch } } };
+    saveConfig(next);
+  }
+
+  function fmtMinute(total: number): string {
+    const mNorm = ((Math.floor(total) % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(mNorm / 60)).padStart(2, "0");
+    const mm = String(mNorm % 60).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  function parseTimeToMinute(val: string, fallback: number): number {
+    const parts = val.split(":");
+    if (parts.length !== 2) return fallback;
+    const h = Number(parts[0]);
+    const min = Number(parts[1]);
+    if (!Number.isFinite(h) || !Number.isFinite(min)) return fallback;
+    return Math.min(23, Math.max(0, h)) * 60 + Math.min(59, Math.max(0, min));
+  }
+
+  let schedule = $derived(currentSchedule());
+  let scheduleWindowText = $derived(
+    schedule.time_window_enabled ? `${fmtMinute(schedule.start_minute)}–${fmtMinute(schedule.end_minute)}` : null,
+  );
 
   function selectWebdavPreset(preset: WebDavPreset) {
     const p = WEBDAV_PRESETS.find((x) => x.value === preset);
@@ -950,6 +991,13 @@
             </span>
           {:else if currentSnap?.state === "waiting_local"}
             <span class="small" style="color: var(--wn)">{m.settings.cloud.waitingLocalHint}</span>
+          {:else if currentSnap?.state === "waiting_schedule"}
+            <span class="small" style="color: var(--wn)">
+              {m.settings.cloud.waitingScheduleHint(
+                scheduleWindowText,
+                schedule.only_when_system_idle ? schedule.idle_minutes : null,
+              )}
+            </span>
           {:else if currentSnap?.state === "auth_required"}
             <span class="small" style="color: var(--dg)">{currentSnap.last_error ?? m.settings.cloud.authRequiredHint}</span>
           {:else if currentSnap?.last_error}
@@ -959,6 +1007,9 @@
           {/if}
         </div>
         <div class="btn-row">
+          {#if currentSnap?.state === "waiting_schedule"}
+            <button class="btn sm primary" onclick={() => api.cloudUploadNow(selected)}>{m.settings.cloud.uploadNow}</button>
+          {/if}
           {#if currentSnap?.state === "uploading" || currentSnap?.state === "paused"}
             {#if currentSnap.paused}
               <button class="btn sm primary" onclick={() => api.cloudResume(selected)}>{m.settings.cloud.resume}</button>
@@ -989,6 +1040,101 @@
           {m.settings.cloud.scanExistingBtn}
         </button>
       </div>
+    </div>
+  </section>
+
+  <!-- 5. 闲时上传（全部云盘共用） -->
+  <section>
+    <h2>{m.settings.cloud.scheduleSection}</h2>
+    <div class="group">
+      <div class="row">
+        <div class="col">
+          <span>{m.settings.cloud.scheduleEnable}</span>
+          <span class="small muted">{m.settings.cloud.scheduleEnableSub}</span>
+        </div>
+        <Switch
+          label={m.settings.cloud.scheduleEnable}
+          checked={schedule.enabled}
+          onchange={(v) => updateSchedule({ enabled: v })}
+        />
+      </div>
+
+      {#if schedule.enabled}
+        <div class="row">
+          <div class="col">
+            <span>{m.settings.cloud.scheduleTimeWindow}</span>
+            <span class="small muted">{m.settings.cloud.scheduleTimeWindowSub}</span>
+          </div>
+          <Switch
+            label={m.settings.cloud.scheduleTimeWindow}
+            checked={schedule.time_window_enabled}
+            onchange={(v) => updateSchedule({ time_window_enabled: v })}
+          />
+        </div>
+        {#if schedule.time_window_enabled}
+          <div class="row">
+            <span class="small muted">{fmtMinute(schedule.start_minute)} – {fmtMinute(schedule.end_minute)}</span>
+            <div class="time-range">
+              <input
+                class="time-input mono"
+                type="time"
+                aria-label={m.settings.cloud.scheduleTimeWindow}
+                value={fmtMinute(schedule.start_minute)}
+                onchange={(e) =>
+                  updateSchedule({ start_minute: parseTimeToMinute(e.currentTarget.value, schedule.start_minute) })}
+              />
+              <span class="small muted">{m.settings.cloud.scheduleTimeTo}</span>
+              <input
+                class="time-input mono"
+                type="time"
+                aria-label={m.settings.cloud.scheduleTimeWindow}
+                value={fmtMinute(schedule.end_minute)}
+                onchange={(e) =>
+                  updateSchedule({ end_minute: parseTimeToMinute(e.currentTarget.value, schedule.end_minute) })}
+              />
+            </div>
+          </div>
+        {/if}
+
+        <div class="row">
+          <div class="col">
+            <span>{m.settings.cloud.scheduleSystemIdle}</span>
+            <span class="small muted">{m.settings.cloud.scheduleSystemIdleSub}</span>
+          </div>
+          <Switch
+            label={m.settings.cloud.scheduleSystemIdle}
+            checked={schedule.only_when_system_idle}
+            onchange={(v) => updateSchedule({ only_when_system_idle: v })}
+          />
+        </div>
+        {#if schedule.only_when_system_idle}
+          <div class="row">
+            <span class="small muted">{m.settings.cloud.scheduleSystemIdle}</span>
+            <select
+              class="select"
+              aria-label={m.settings.cloud.scheduleSystemIdle}
+              value={String(schedule.idle_minutes)}
+              onchange={(e) => updateSchedule({ idle_minutes: Number(e.currentTarget.value) })}
+            >
+              {#each [5, 10, 15, 30, 60] as mins (mins)}
+                <option value={String(mins)}>{m.settings.cloud.scheduleIdleOption(mins)}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
+
+        <div class="row">
+          <div class="col">
+            <span>{m.settings.cloud.schedulePauseCardBackup}</span>
+            <span class="small muted">{m.settings.cloud.schedulePauseCardBackupSub}</span>
+          </div>
+          <Switch
+            label={m.settings.cloud.schedulePauseCardBackup}
+            checked={schedule.pause_during_card_backup}
+            onchange={(v) => updateSchedule({ pause_during_card_backup: v })}
+          />
+        </div>
+      {/if}
     </div>
   </section>
 </div>
@@ -1091,6 +1237,25 @@
     outline: none;
   }
   .field:focus {
+    border-color: var(--ac);
+  }
+  .time-range {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .time-input {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--bs);
+    background: var(--s2);
+    color: var(--ink);
+    font-size: 12.5px;
+    outline: none;
+  }
+  .time-input:focus {
     border-color: var(--ac);
   }
   .btn-row {

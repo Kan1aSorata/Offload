@@ -143,6 +143,7 @@ export interface Messages {
     cloudTitle: string;
     cloudUploading: (pending: number) => string;
     cloudPaused: (pending: number) => string;
+    cloudWaitingSchedule: (pending: number) => string;
     cloudWaitingLocal: (pending: number) => string;
     cloudAuthRequired: string;
     cloudError: (failed: number) => string;
@@ -192,15 +193,28 @@ export interface Messages {
       queueSection: string;
       queueStats: (pending: number, done: number, failed: number) => string;
       uploadingNow: (file: string, active: number, pct: number) => string;
+      waitingScheduleHint: (windowText: string | null, idleMins: number | null) => string;
       waitingLocalHint: string;
       authRequiredHint: string;
       idleHint: string;
       pause: string;
       resume: string;
+      uploadNow: string;
       retryFailed: string;
       scanExisting: string;
       scanExistingSub: string;
       scanExistingBtn: string;
+      scheduleSection: string;
+      scheduleEnable: string;
+      scheduleEnableSub: string;
+      scheduleTimeWindow: string;
+      scheduleTimeWindowSub: string;
+      scheduleTimeTo: string;
+      scheduleSystemIdle: string;
+      scheduleSystemIdleSub: string;
+      scheduleIdleOption: (mins: number) => string;
+      schedulePauseCardBackup: string;
+      schedulePauseCardBackupSub: string;
     };
     backup: {
       destinationSection: string;
@@ -461,6 +475,7 @@ const zh: Messages = {
     cloudTitle: "Google Drive 同步",
     cloudUploading: (pending) => `后台上传中 · 剩余 ${pending} 个`,
     cloudPaused: (pending) => `已暂停 · 剩余 ${pending} 个`,
+    cloudWaitingSchedule: (pending) => `等待闲时上传 · 待传 ${pending} 个`,
     cloudWaitingLocal: (pending) => `等待连接本地备份盘（待传 ${pending} 个）`,
     cloudAuthRequired: "Google Drive 授权已失效，请重新连接",
     cloudError: (failed) => `${failed} 个文件上传失败`,
@@ -515,15 +530,35 @@ const zh: Messages = {
       queueStats: (pending, done, failed) => `待上传 ${pending} · 已完成 ${done} · 失败 ${failed}`,
       uploadingNow: (file, active, pct) =>
         active > 1 ? `正在并发上传 ${file} 等 ${active} 个文件（${pct}%）` : `正在上传 ${file}（${pct}%）`,
+      waitingScheduleHint: (win, idleMins) => {
+        const parts: string[] = [];
+        if (win) parts.push(`时段 ${win}`);
+        if (idleMins != null) parts.push(`无人操作 ${idleMins} 分钟`);
+        return parts.length > 0
+          ? `等待闲时条件（${parts.join("，")}），满足后将自动开始上传。`
+          : "正在等待本地备份完成或闲时条件满足后自动上传。";
+      },
       waitingLocalHint: "部分待上传文件位于当前未连接的外置盘上，接入目标盘后将自动继续。",
       authRequiredHint: "授权已失效或未登录，请重新连接 Google Drive。",
       idleHint: "所有队列文件已同步完成。",
       pause: "暂停上传",
       resume: "继续上传",
+      uploadNow: "立即上传",
       retryFailed: "重试失败项",
       scanExisting: "补传本地已有备份",
       scanExistingSub: "扫描当前备份目录，将符合规则且尚未同步的文件加入队列（云端同名同 MD5 文件会自动秒传跳过）",
       scanExistingBtn: "立即扫描并同步",
+      scheduleSection: "闲时上传（全部云盘共用）",
+      scheduleEnable: "开启闲时上传",
+      scheduleEnableSub: "本地烤卡与弹卡不受影响，云端上传仅在空闲时段执行，避免白天抢占网络与磁盘带宽",
+      scheduleTimeWindow: "仅在指定时段上传",
+      scheduleTimeWindowSub: "支持跨午夜设置（如 23:00 至次日 07:00）；超出时段会自动暂停并保留队列",
+      scheduleTimeTo: "至",
+      scheduleSystemIdle: "仅在电脑无人操作时上传",
+      scheduleSystemIdleSub: "连续无键鼠操作达到设定时长后自动上传，回来操作电脑时自动让出带宽",
+      scheduleIdleOption: (mins) => `${mins} 分钟`,
+      schedulePauseCardBackup: "备份存储卡时暂停云上传",
+      schedulePauseCardBackupSub: "插卡高速拷贝期间优先把 SSD 读写留给本地备份，完成后自动继续",
     },
     backup: {
       destinationSection: "目标",
@@ -813,6 +848,7 @@ const ja: Messages = {
     cloudTitle: "Google ドライブ同期",
     cloudUploading: (pending) => `バックグラウンド送信中 · 残り ${pending} 件`,
     cloudPaused: (pending) => `一時停止中 · 残り ${pending} 件`,
+    cloudWaitingSchedule: (pending) => `待機中（オフピーク待ち · 残り ${pending} 件）`,
     cloudWaitingLocal: (pending) => `保存先ドライブの接続待ち（残り ${pending} 件）`,
     cloudAuthRequired: "Google ドライブの認証が期限切れです",
     cloudError: (failed) => `${failed} 件のアップロードに失敗`,
@@ -867,15 +903,35 @@ const ja: Messages = {
       queueStats: (pending, done, failed) => `待機中 ${pending} · 完了 ${done} · 失敗 ${failed}`,
       uploadingNow: (file, active, pct) =>
         active > 1 ? `${file} など ${active} 件を並行アップロード中（${pct}%）` : `${file} をアップロード中（${pct}%）`,
+      waitingScheduleHint: (win, idleMins) => {
+        const parts: string[] = [];
+        if (win) parts.push(`時間帯 ${win}`);
+        if (idleMins != null) parts.push(`無操作 ${idleMins} 分`);
+        return parts.length > 0
+          ? `オフピーク条件（${parts.join("・")}）を満たすと自動でアップロードを開始します。`
+          : "ローカルバックアップ完了またはオフピーク条件の達成を待機しています。";
+      },
       waitingLocalHint: "一部の待機ファイルがある外付けドライブが未接続です。接続すると自動で再開します。",
       authRequiredHint: "認証が切れているか未接続です。Google ドライブに再接続してください。",
       idleHint: "キュー内のファイルはすべて同期済みです。",
       pause: "一時停止",
       resume: "再開",
+      uploadNow: "今すぐ送信",
       retryFailed: "失敗を再試行",
       scanExisting: "既存のローカルバックアップを補完同期",
       scanExistingSub: "現在の保存先フォルダを走査し、未同期の対象ファイルをキューに追加します（同一 MD5 のファイルは重複送信しません）",
       scanExistingBtn: "今すぐ走査して同期",
+      scheduleSection: "オフピーク送信（すべてのクラウド共通）",
+      scheduleEnable: "オフピーク時のみアップロード",
+      scheduleEnableSub: "カードからのローカルコピーは通常通り実行し、クラウド送信だけを夜間や空き時間に回します",
+      scheduleTimeWindow: "指定時間帯のみ送信",
+      scheduleTimeWindowSub: "日付をまたぐ指定（例：23:00〜07:00）に対応。時間外は自動で一時停止します",
+      scheduleTimeTo: "〜",
+      scheduleSystemIdle: "PC 無操作時のみ送信",
+      scheduleSystemIdleSub: "キーボード・マウス操作がない状態が続いたときだけ送信し、操作を再開すると自動で譲ります",
+      scheduleIdleOption: (mins) => `${mins} 分`,
+      schedulePauseCardBackup: "カードバックアップ中はクラウド送信を一時停止",
+      schedulePauseCardBackupSub: "カードのコピー中は SSD の帯域を優先し、完了後に自動で再開します",
     },
     backup: {
       destinationSection: "保存先",
@@ -1168,6 +1224,7 @@ const en: Messages = {
     cloudTitle: "Google Drive Sync",
     cloudUploading: (pending) => `Uploading in background · ${pending} left`,
     cloudPaused: (pending) => `Paused · ${pending} left`,
+    cloudWaitingSchedule: (pending) => `Waiting for off-peak · ${pending} queued`,
     cloudWaitingLocal: (pending) => `Waiting for backup drive (${pending} queued)`,
     cloudAuthRequired: "Google Drive sign-in expired",
     cloudError: (failed) => `${failed} upload${failed === 1 ? "" : "s"} failed`,
@@ -1222,15 +1279,35 @@ const en: Messages = {
       queueStats: (pending, done, failed) => `${pending} pending · ${done} done · ${failed} failed`,
       uploadingNow: (file, active, pct) =>
         active > 1 ? `Uploading ${file} + ${active - 1} more (${pct}%)` : `Uploading ${file} (${pct}%)`,
+      waitingScheduleHint: (win, idleMins) => {
+        const parts: string[] = [];
+        if (win) parts.push(`window ${win}`);
+        if (idleMins != null) parts.push(`${idleMins} min idle`);
+        return parts.length > 0
+          ? `Waiting for off-peak schedule (${parts.join(", ")}). Uploads will start automatically.`
+          : "Waiting for local backup or off-peak conditions before uploading.";
+      },
       waitingLocalHint: "Some queued files are on a disconnected drive. Upload will resume when reconnected.",
       authRequiredHint: "Authorization expired or missing. Please reconnect Google Drive.",
       idleHint: "All queued files are synced.",
       pause: "Pause",
       resume: "Resume",
+      uploadNow: "Upload Now",
       retryFailed: "Retry Failed",
       scanExisting: "Backfill existing local backups",
       scanExistingSub: "Scan the backup destination and enqueue matching files not yet uploaded (identical MD5 files are skipped automatically)",
       scanExistingBtn: "Scan & Sync Now",
+      scheduleSection: "Off-Peak Upload (All Clouds)",
+      scheduleEnable: "Only upload during idle / off-peak hours",
+      scheduleEnableSub: "Local card backups stay full-speed; cloud uploads wait until off-peak so daytime bandwidth stays free",
+      scheduleTimeWindow: "Restrict to time window",
+      scheduleTimeWindowSub: "Supports overnight ranges (e.g. 23:00 to 07:00); pauses cleanly outside the window",
+      scheduleTimeTo: "to",
+      scheduleSystemIdle: "Only upload when computer is idle",
+      scheduleSystemIdleSub: "Starts after no keyboard/mouse input for the chosen duration and yields when you return",
+      scheduleIdleOption: (mins) => `${mins} min`,
+      schedulePauseCardBackup: "Pause cloud uploads during card offload",
+      schedulePauseCardBackupSub: "Reserves SSD throughput for local card copies and resumes automatically afterward",
     },
     backup: {
       destinationSection: "Destination",

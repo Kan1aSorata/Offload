@@ -110,6 +110,7 @@ pub fn run() {
             commands::cloud_resume,
             commands::cloud_retry,
             commands::cloud_scan_local,
+            commands::cloud_upload_now,
             commands::recent_cloud_uploads,
             commands::get_update_state,
             commands::check_for_updates,

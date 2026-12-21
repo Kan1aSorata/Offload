@@ -224,6 +224,8 @@
         return m.popover.cloudUploading(c.pending_count);
       case "paused":
         return m.popover.cloudPaused(c.pending_count);
+      case "waiting_schedule":
+        return m.popover.cloudWaitingSchedule(c.pending_count);
       case "waiting_local":
         return m.popover.cloudWaitingLocal(c.pending_count);
       case "auth_required":
@@ -242,6 +244,7 @@
         c.enabled &&
         (c.state === "uploading" ||
           c.state === "paused" ||
+          c.state === "waiting_schedule" ||
           c.state === "waiting_local" ||
           c.state === "auth_required" ||
           c.state === "error" ||
@@ -630,7 +633,7 @@
           class="cloud-icon"
           class:tone-ok={cloud.state === "idle"}
           class:tone-ac={cloud.state === "uploading" || cloud.state === "paused"}
-          class:tone-wn={cloud.state === "waiting_local"}
+          class:tone-wn={cloud.state === "waiting_local" || cloud.state === "waiting_schedule"}
           class:tone-dg={cloud.state === "error" || cloud.state === "auth_required"}
         >
           <Icon
@@ -648,6 +651,10 @@
           </button>
         {:else if cloud.state === "paused"}
           <button class="cloud-btn" aria-label={m.settings.cloud.resume} onclick={() => api.cloudResume(cloud.provider)}>
+            <Icon name="play" size={14} />
+          </button>
+        {:else if cloud.state === "waiting_schedule"}
+          <button class="cloud-btn" aria-label={m.settings.cloud.uploadNow} title={m.settings.cloud.uploadNow} onclick={() => api.cloudUploadNow(cloud.provider)}>
             <Icon name="play" size={14} />
           </button>
         {:else if cloud.state === "error"}

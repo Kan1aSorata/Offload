@@ -152,7 +152,20 @@ export interface DropboxConfig {
   account_name: string | null;
 }
 
+export interface CloudScheduleConfig {
+  enabled: boolean;
+  time_window_enabled: boolean;
+  /** 距当日 00:00 的分钟数（0..=1439），默认 1380 (23:00) */
+  start_minute: number;
+  /** 距当日 00:00 的分钟数（0..=1439），默认 420 (07:00) */
+  end_minute: number;
+  only_when_system_idle: boolean;
+  idle_minutes: number;
+  pause_during_card_backup: boolean;
+}
+
 export interface CloudProvidersConfig {
+  schedule: CloudScheduleConfig;
   webdav: WebDavConfig;
   s3: S3Config;
   onedrive: OneDriveConfig;
@@ -184,7 +197,15 @@ export interface Config {
   cloud: CloudProvidersConfig;
 }
 
-export type CloudState = "disabled" | "idle" | "uploading" | "paused" | "waiting_local" | "auth_required" | "error";
+export type CloudState =
+  | "disabled"
+  | "idle"
+  | "uploading"
+  | "paused"
+  | "waiting_schedule"
+  | "waiting_local"
+  | "auth_required"
+  | "error";
 
 export interface CloudSnapshot {
   provider?: CloudProviderId;
@@ -357,6 +378,7 @@ export const api = {
   cloudResume: (provider?: CloudProviderId) => invoke<void>("cloud_resume", { provider: provider ?? null }),
   cloudRetry: (provider?: CloudProviderId) => invoke<void>("cloud_retry", { provider: provider ?? null }),
   cloudScanLocal: (provider?: CloudProviderId) => invoke<void>("cloud_scan_local", { provider: provider ?? null }),
+  cloudUploadNow: (provider?: CloudProviderId) => invoke<void>("cloud_upload_now", { provider: provider ?? null }),
   recentCloudUploads: (limit = 20, provider?: CloudProviderId) =>
     invoke<CloudUploadRow[]>("recent_cloud_uploads", { limit, provider: provider ?? null }),
   getUpdateState: () => invoke<UpdateSnapshot>("get_update_state"),

@@ -8,6 +8,7 @@ use anyhow::Result;
 use crossbeam_channel::{unbounded, Sender};
 
 use crate::config::Config;
+use crate::progress::Progress;
 
 use super::auth::{DefaultTokenStore, TokenStore};
 use super::types::{
@@ -86,7 +87,11 @@ pub struct CloudManager {
 
 impl CloudManager {
     /// 为全部支持的云端目标启动独立后台上传线程（未启用时线程完全零唤醒阻塞）。
-    pub fn start(config: Arc<RwLock<Config>>, manifest_path: PathBuf) -> Result<Self> {
+    pub fn start(
+        config: Arc<RwLock<Config>>,
+        local_progress: Arc<Progress>,
+        manifest_path: PathBuf,
+    ) -> Result<Self> {
         let notifier = Arc::new(MultiCloudNotifier::new());
         let mut handles = HashMap::new();
 
@@ -99,6 +104,7 @@ impl CloudManager {
                 id,
                 config.clone(),
                 progress.clone(),
+                local_progress.clone(),
                 manifest_path.clone(),
                 token_store.clone(),
             );
@@ -208,6 +214,19 @@ impl CloudManager {
     pub fn scan_local(&self, id: CloudProviderId) {
         self.handles[&id].progress.resume();
         let _ = self.handles[&id].cmd.send(CloudCommand::ScanLocalTarget);
+    }
+
+    pub fn upload_now(&self, id: CloudProviderId) {
+        let h = &self.handles[&id];
+        h.progress.resume();
+        let _ = h.cmd.send(CloudCommand::UploadNow);
+    }
+
+    pub fn upload_now_all(&self) {
+        for h in self.handles.values() {
+            h.progress.resume();
+            let _ = h.cmd.send(CloudCommand::UploadNow);
+        }
     }
 
     pub fn disconnect(&self, id: CloudProviderId) {

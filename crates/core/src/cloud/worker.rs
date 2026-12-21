@@ -10,6 +10,7 @@ use walkdir::WalkDir;
 
 use crate::config::{CloudUploadFilter, Config};
 use crate::manifest::{CloudUploadRow, Manifest};
+use crate::progress::Progress;
 
 use super::auth::TokenStore;
 use super::error::CloudError;
@@ -25,6 +26,7 @@ pub struct GenericCloudWorker {
     provider_id: CloudProviderId,
     cfg: Arc<RwLock<Config>>,
     progress: Arc<CloudProgress>,
+    local_progress: Arc<Progress>,
     manifest_path: PathBuf,
     token_store: Arc<dyn TokenStore>,
 }
@@ -34,6 +36,7 @@ impl GenericCloudWorker {
         provider_id: CloudProviderId,
         cfg: Arc<RwLock<Config>>,
         progress: Arc<CloudProgress>,
+        local_progress: Arc<Progress>,
         manifest_path: PathBuf,
         token_store: Arc<dyn TokenStore>,
     ) -> Self {
@@ -41,6 +44,7 @@ impl GenericCloudWorker {
             provider_id,
             cfg,
             progress,
+            local_progress,
             manifest_path,
             token_store,
         }
@@ -116,6 +120,7 @@ impl GenericCloudWorker {
         let mut missing_ids: Vec<i64> = Vec::new();
         let mut auth_blocked = false;
         let mut quota_blocked = false;
+        let mut bypass_schedule = false;
         let mut in_flight: JoinSet<UploadOutcome> = JoinSet::new();
 
         loop {
@@ -128,6 +133,7 @@ impl GenericCloudWorker {
                         &mut missing_ids,
                         &mut auth_blocked,
                         &mut quota_blocked,
+                        &mut bypass_schedule,
                         &mut client,
                     )
                     .await;
@@ -149,10 +155,16 @@ impl GenericCloudWorker {
                 stats.clone(),
             );
 
+            let card_busy = self.local_progress.state().is_active();
+            let schedule_blocked =
+                !bypass_schedule && !cfg.cloud.schedule.is_upload_allowed_now(card_busy);
+            self.progress.set_schedule_paused(schedule_blocked);
+
             let can_dispatch = enabled
                 && connected
                 && !auth_blocked
                 && !quota_blocked
+                && !schedule_blocked
                 && !self.progress.is_paused()
                 && !self.progress.is_cancelled();
 
@@ -238,11 +250,18 @@ impl GenericCloudWorker {
             }
 
             // 此时无在途任务，更新稳态快照
+            self.progress.set_schedule_paused(false);
             let cfg = self.read_cfg();
             let enabled = cfg.provider_enabled(self.provider_id);
             let connected = self.is_connected(&cfg);
             let (account_email, account_name) = cfg.provider_account_meta(self.provider_id);
             let stats = manifest.cloud_upload_stats(provider_key).unwrap_or_default();
+            if stats.pending == 0 && stats.uploading == 0 {
+                bypass_schedule = false;
+            }
+            let card_busy = self.local_progress.state().is_active();
+            let schedule_blocked =
+                !bypass_schedule && !cfg.cloud.schedule.is_upload_allowed_now(card_busy);
             self.progress.sync_meta(
                 enabled,
                 connected,
@@ -264,6 +283,8 @@ impl GenericCloudWorker {
                 self.progress.set_state(CloudState::Paused, None);
             } else if quota_blocked {
                 self.progress.set_state(CloudState::Error, Some(CloudError::QuotaExceeded.to_string()));
+            } else if schedule_blocked && stats.pending > 0 {
+                self.progress.set_state(CloudState::WaitingSchedule, None);
             } else if !missing_ids.is_empty() && stats.pending > 0 {
                 self.progress.set_state(CloudState::WaitingLocal, None);
             } else if stats.failed > 0 {
@@ -276,10 +297,23 @@ impl GenericCloudWorker {
                 self.progress.set_state(CloudState::Idle, None);
             }
 
-            // 空闲/暂停/阻塞时零唤醒阻塞等待下一次指令
+            // 空闲/暂停/阻塞时零唤醒阻塞等待下一次指令；等待闲时或等待本地盘时低频定时复查
+            let wait_schedule = enabled
+                && connected
+                && !auth_blocked
+                && !quota_blocked
+                && !self.progress.is_paused()
+                && schedule_blocked
+                && stats.pending > 0;
             let wait_missing = !missing_ids.is_empty() && enabled && !self.progress.is_paused();
             let cmd = tokio::task::block_in_place(|| {
-                if wait_missing {
+                if wait_schedule {
+                    match rx.recv_timeout(cfg.cloud.schedule.poll_interval()) {
+                        Ok(c) => Some(Ok(c)),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Some(Err(())),
+                    }
+                } else if wait_missing {
                     match rx.recv_timeout(Duration::from_secs(15)) {
                         Ok(c) => Some(Ok(c)),
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
@@ -292,7 +326,9 @@ impl GenericCloudWorker {
 
             match cmd {
                 None => {
-                    missing_ids.clear();
+                    if wait_missing {
+                        missing_ids.clear();
+                    }
                     continue;
                 }
                 Some(Err(())) => return,
@@ -305,6 +341,7 @@ impl GenericCloudWorker {
                             &mut missing_ids,
                             &mut auth_blocked,
                             &mut quota_blocked,
+                            &mut bypass_schedule,
                             &mut client,
                         )
                         .await;
@@ -325,6 +362,7 @@ impl GenericCloudWorker {
         missing_ids: &mut Vec<i64>,
         auth_blocked: &mut bool,
         quota_blocked: &mut bool,
+        bypass_schedule: &mut bool,
         client: &mut Option<Arc<dyn CloudProvider>>,
     ) -> bool {
         let provider_key = self.provider_id.as_str();
@@ -341,6 +379,8 @@ impl GenericCloudWorker {
                 missing_ids.clear();
                 *auth_blocked = false;
                 *quota_blocked = false;
+                *bypass_schedule = false;
+                self.progress.set_schedule_paused(false);
                 self.progress.clear_cancel();
                 *client = None;
             }
@@ -348,6 +388,14 @@ impl GenericCloudWorker {
                 let _ = manifest.retry_failed_cloud_uploads(provider_key);
                 missing_ids.clear();
                 *auth_blocked = false;
+                *quota_blocked = false;
+                self.progress.clear_cancel();
+            }
+            CloudCommand::UploadNow => {
+                *bypass_schedule = true;
+                self.progress.set_schedule_paused(false);
+                self.progress.resume();
+                missing_ids.clear();
                 *quota_blocked = false;
                 self.progress.clear_cancel();
             }
@@ -375,6 +423,8 @@ impl GenericCloudWorker {
                 missing_ids.clear();
                 *auth_blocked = false;
                 *quota_blocked = false;
+                *bypass_schedule = false;
+                self.progress.set_schedule_paused(false);
                 self.progress.clear_cancel();
             }
             CloudCommand::Shutdown => {

@@ -571,10 +571,118 @@ impl DropboxConfig {
     }
 }
 
+/// 云备份闲时上传策略（对所有已启用的云端目标统一生效）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudScheduleConfig {
+    /// 是否开启闲时上传
+    pub enabled: bool,
+    /// 仅在指定时间段内上传（例如夜间 23:00 – 07:00）
+    pub time_window_enabled: bool,
+    /// 开始时间（距当日 00:00 的分钟数，0..=1439；默认 23:00 = 1380）
+    pub start_minute: u16,
+    /// 结束时间（距当日 00:00 的分钟数，0..=1439；默认 07:00 = 420；小于 start_minute 表示跨午夜）
+    pub end_minute: u16,
+    /// 仅在电脑无人操作（系统空闲）时上传
+    pub only_when_system_idle: bool,
+    /// 判定电脑空闲所需的无操作分钟数（1..=240，默认 10 分钟）
+    pub idle_minutes: u16,
+    /// 本地正在备份存储卡时暂停云端上传，避免抢占目标盘读写带宽
+    pub pause_during_card_backup: bool,
+}
+
+impl Default for CloudScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time_window_enabled: true,
+            start_minute: 23 * 60,
+            end_minute: 7 * 60,
+            only_when_system_idle: false,
+            idle_minutes: 10,
+            pause_during_card_backup: true,
+        }
+    }
+}
+
+impl CloudScheduleConfig {
+    pub fn effective_idle_minutes(&self) -> u16 {
+        self.idle_minutes.clamp(1, 240)
+    }
+
+    /// 判断给定分钟（0..=1439）是否处于设定的时间窗口内；起止相同时视为全天允许
+    pub fn is_within_time_window(&self, minute_of_day: u16) -> bool {
+        let now = minute_of_day % 1440;
+        let start = self.start_minute % 1440;
+        let end = self.end_minute % 1440;
+        if start == end {
+            return true;
+        }
+        if start < end {
+            now >= start && now < end
+        } else {
+            now >= start || now < end
+        }
+    }
+
+    /// 结合当前本地时间、系统空闲秒数和本地拷卡状态，判断当前是否允许云端上传
+    pub fn is_upload_allowed(
+        &self,
+        minute_of_day: u16,
+        system_idle_secs: Option<u64>,
+        card_backup_active: bool,
+    ) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if self.pause_during_card_backup && card_backup_active {
+            return false;
+        }
+        if self.time_window_enabled && !self.is_within_time_window(minute_of_day) {
+            return false;
+        }
+        if self.only_when_system_idle {
+            let threshold_secs = u64::from(self.effective_idle_minutes()) * 60;
+            if let Some(idle) = system_idle_secs {
+                if idle < threshold_secs {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// 使用当前系统本地时间与平台空闲时间判定是否允许上传
+    pub fn is_upload_allowed_now(&self, card_backup_active: bool) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        let minute_of_day = (now.hour() * 60 + now.minute()) as u16;
+        let idle_secs = if self.only_when_system_idle {
+            crate::platform::system_idle_seconds()
+        } else {
+            None
+        };
+        self.is_upload_allowed(minute_of_day, idle_secs, card_backup_active)
+    }
+
+    /// 等待闲时期间的轮询间隔（纯时间窗口用 20 秒，含空闲/拷卡检测用 5 秒）
+    pub fn poll_interval(&self) -> std::time::Duration {
+        if self.only_when_system_idle || self.pause_during_card_backup {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_secs(20)
+        }
+    }
+}
+
 /// 除 Google Drive 外的其余云端存储配置（Google Drive 保留在顶层 `Config.gdrive` 以完全兼容旧配置）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CloudProvidersConfig {
+    pub schedule: CloudScheduleConfig,
     pub webdav: WebDavConfig,
     pub s3: S3Config,
     pub onedrive: OneDriveConfig,
@@ -894,5 +1002,46 @@ mod tests {
         assert_eq!(g.effective_client_secret(), Some("my-secret"));
         g.root_folder_name = "/Photos / Camera\\Offload/".into();
         assert_eq!(g.root_folder_segments(), vec!["Photos", "Camera", "Offload"]);
+    }
+
+    #[test]
+    fn cloud_schedule_window_and_idle_rules() {
+        let mut s = CloudScheduleConfig::default();
+        assert!(!s.enabled);
+        assert!(s.is_upload_allowed(12 * 60, Some(0), true));
+
+        // 开启默认夜间时段 23:00–07:00
+        s.enabled = true;
+        assert!(s.is_within_time_window(23 * 60));
+        assert!(s.is_within_time_window(2 * 60 + 30));
+        assert!(s.is_within_time_window(6 * 60 + 59));
+        assert!(!s.is_within_time_window(7 * 60));
+        assert!(!s.is_within_time_window(14 * 60));
+        assert!(!s.is_within_time_window(22 * 60 + 59));
+
+        // 拷卡让路
+        assert!(!s.is_upload_allowed(23 * 60 + 10, None, true));
+        assert!(s.is_upload_allowed(23 * 60 + 10, None, false));
+
+        // 同日时段 01:00–06:00
+        s.start_minute = 60;
+        s.end_minute = 6 * 60;
+        assert!(!s.is_within_time_window(30));
+        assert!(s.is_within_time_window(60));
+        assert!(s.is_within_time_window(5 * 60 + 59));
+        assert!(!s.is_within_time_window(6 * 60));
+
+        // 系统空闲叠加判定（10 分钟）
+        s.only_when_system_idle = true;
+        s.idle_minutes = 10;
+        assert!(!s.is_upload_allowed(2 * 60, Some(599), false));
+        assert!(s.is_upload_allowed(2 * 60, Some(600), false));
+        // 窗口外即使空闲也不允许
+        assert!(!s.is_upload_allowed(12 * 60, Some(3600), false));
+
+        // 起止相同时视为全天允许
+        s.start_minute = 0;
+        s.end_minute = 0;
+        assert!(s.is_within_time_window(15 * 60));
     }
 }

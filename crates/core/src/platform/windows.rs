@@ -1181,6 +1181,34 @@ impl Drop for SleepGuard {
     }
 }
 
+#[repr(C)]
+struct LASTINPUTINFO {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+/// 返回距离上次键盘/鼠标操作的空闲秒数（无需额外权限）。
+pub fn system_idle_seconds() -> Option<u64> {
+    let mut lii = LASTINPUTINFO { cb_size: std::mem::size_of::<LASTINPUTINFO>() as u32, dw_time: 0 };
+    let ok = unsafe { GetLastInputInfo(&mut lii) };
+    if ok == 0 {
+        return None;
+    }
+    let now = unsafe { GetTickCount() };
+    let elapsed_ms = now.wrapping_sub(lii.dw_time);
+    Some((elapsed_ms / 1000) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

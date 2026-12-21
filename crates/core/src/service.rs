@@ -30,7 +30,11 @@ impl Service {
     pub fn start(config: Config, manifest_path: PathBuf, notify: Sender<Notice>) -> Result<Self> {
         let config = Arc::new(RwLock::new(config));
         let progress = Arc::new(Progress::new());
-        let cloud_manager = Arc::new(CloudManager::start(config.clone(), manifest_path.clone())?);
+        let cloud_manager = Arc::new(CloudManager::start(
+            config.clone(),
+            progress.clone(),
+            manifest_path.clone(),
+        )?);
         let cloud_progress = cloud_manager.progress_of(CloudProviderId::GoogleDrive);
 
         let manifest = Manifest::open(&manifest_path)?;
@@ -95,7 +99,7 @@ impl Service {
 
     /// 更新配置；目标变化时尝试恢复挂起的任务，云盘配置变化时通知对应后台上传线程
     pub fn set_config(&self, mut cfg: Config) {
-        let (target_changed, changed_providers) = {
+        let (target_changed, schedule_changed, changed_providers) = {
             let mut g = self.config.write().unwrap_or_else(|e| e.into_inner());
             if g.gdrive.root_folder_segments() != cfg.gdrive.root_folder_segments()
                 || g.gdrive.account_email != cfg.gdrive.account_email
@@ -114,6 +118,7 @@ impl Service {
 
             let target_changed =
                 g.target_path != cfg.target_path || g.target_volume_uuid != cfg.target_volume_uuid;
+            let schedule_changed = g.cloud.schedule != cfg.cloud.schedule;
 
             let mut changed = Vec::new();
             if g.gdrive != cfg.gdrive {
@@ -139,13 +144,17 @@ impl Service {
             }
 
             *g = cfg;
-            (target_changed, changed)
+            (target_changed, schedule_changed, changed)
         };
         if target_changed {
             let _ = self.cmd.send(Command::TargetMounted);
         }
-        for id in changed_providers {
-            self.cloud_manager.notify_config_changed(id);
+        if schedule_changed {
+            self.cloud_manager.notify_all_config_changed();
+        } else {
+            for id in changed_providers {
+                self.cloud_manager.notify_config_changed(id);
+            }
         }
     }
 
@@ -193,6 +202,14 @@ impl Service {
 
     pub fn cloud_scan_local_provider(&self, id: CloudProviderId) {
         self.cloud_manager.scan_local(id);
+    }
+
+    pub fn cloud_upload_now_provider(&self, id: CloudProviderId) {
+        self.cloud_manager.upload_now(id);
+    }
+
+    pub fn cloud_upload_now_all(&self) {
+        self.cloud_manager.upload_now_all();
     }
 
     pub fn cloud_notify_changed(&self) {

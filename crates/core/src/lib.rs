@@ -22,9 +22,9 @@ pub use cloud::{
     MultiCloudSnapshot, UploadedFile,
 };
 pub use config::{
-    AliyunDriveConfig, AliyunDriveSpace, BaiduPanConfig, CloudProvidersConfig, CloudUploadFilter,
-    Config, DropboxConfig, FolderLayout, GoogleDriveConfig, OneDriveConfig, PopoverDensity,
-    S3Config, S3Preset, WebDavConfig, WebDavPreset,
+    AliyunDriveConfig, AliyunDriveSpace, BaiduPanConfig, CloudProvidersConfig, CloudScheduleConfig,
+    CloudUploadFilter, Config, DropboxConfig, FolderLayout, GoogleDriveConfig, OneDriveConfig,
+    PopoverDensity, S3Config, S3Preset, WebDavConfig, WebDavPreset,
 };
 pub use gdrive::DriveAbout;
 pub use i18n::{Language, Locale};

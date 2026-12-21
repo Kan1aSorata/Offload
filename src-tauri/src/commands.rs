@@ -625,6 +625,14 @@ pub fn cloud_scan_local(state: State<AppState>, provider: Option<CloudProviderId
 }
 
 #[tauri::command]
+pub fn cloud_upload_now(state: State<AppState>, provider: Option<CloudProviderId>) {
+    match provider {
+        Some(id) => state.service.cloud_upload_now_provider(id),
+        None => state.service.cloud_upload_now_all(),
+    }
+}
+
+#[tauri::command]
 pub async fn recent_cloud_uploads(
     state: State<'_, AppState>,
     provider: Option<CloudProviderId>,

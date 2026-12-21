@@ -16,16 +16,16 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
     free_space, is_external_mount, is_internal_bsd, is_system_root, list_external_volumes, read_file_nocache,
-    set_nocache, volume_info, volume_uuid_for_bsd, MacEjector as PlatformEjector, MacWatcher as PlatformWatcher,
-    SleepGuard,
+    set_nocache, system_idle_seconds, volume_info, volume_uuid_for_bsd, MacEjector as PlatformEjector,
+    MacWatcher as PlatformWatcher, SleepGuard,
 };
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
-    free_space, is_external_mount, is_system_root, list_external_volumes, read_file_nocache, set_nocache, volume_info,
-    SleepGuard, WinEjector as PlatformEjector, WinWatcher as PlatformWatcher,
+    free_space, is_external_mount, is_system_root, list_external_volumes, read_file_nocache, set_nocache,
+    system_idle_seconds, volume_info, SleepGuard, WinEjector as PlatformEjector, WinWatcher as PlatformWatcher,
 };
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -70,6 +70,10 @@ mod fallback {
         None
     }
 
+    pub fn system_idle_seconds() -> Option<u64> {
+        None
+    }
+
     pub fn is_system_root(path: &Path) -> bool {
         path == Path::new("/")
     }
@@ -102,8 +106,8 @@ mod fallback {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub use fallback::{
-    free_space, is_external_mount, is_system_root, list_external_volumes, read_file_nocache, set_nocache, volume_info,
-    PlatformEjector, PlatformWatcher, SleepGuard,
+    free_space, is_external_mount, is_system_root, list_external_volumes, read_file_nocache, set_nocache,
+    system_idle_seconds, volume_info, PlatformEjector, PlatformWatcher, SleepGuard,
 };
 
 /// 卷挂载事件。回调线程只负责发出它，不做任何文件 I/O。

@@ -59,6 +59,11 @@ extern "C" {
     fn IOPMAssertionRelease(id: u32) -> i32;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+}
+
 /// 从 DiskArbitration 描述字典里取出的字段
 struct DiskDesc {
     bsd: String,
@@ -406,6 +411,13 @@ impl Drop for SleepGuard {
     }
 }
 
+/// 返回距离上次键鼠/触控板操作的空闲秒数（无需辅助功能权限）。
+pub fn system_idle_seconds() -> Option<u64> {
+    // kCGEventSourceStateHIDSystemState = 1, kCGAnyInputEventType = ~0u32
+    let secs = unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) };
+    (secs.is_finite() && secs >= 0.0).then_some(secs as u64)
+}
+
 #[allow(dead_code)]
 fn cstr(p: *const libc::c_char) -> String {
     unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() }
@@ -419,5 +431,10 @@ mod tests {
     fn dissenter_with_path() {
         let m = "Unmount of disk4 failed: at least one volume could not be unmounted\nUnmount failed for /Volumes/EOS: dissented by PID 412 (/System/Library/Frameworks/CoreServices.framework/mds)";
         assert_eq!(parse_dissenter(m).as_deref(), Some("mds, PID 412"));
+    }
+
+    #[test]
+    fn queries_system_idle_seconds() {
+        assert!(system_idle_seconds().is_some());
     }
 }

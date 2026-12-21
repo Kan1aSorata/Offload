@@ -60,6 +60,15 @@ export function installMock() {
       account_name: params.get("cloud") === "uploading" ? "Demo User" : null,
     },
     cloud: {
+      schedule: {
+        enabled: false,
+        time_window_enabled: true,
+        start_minute: 23 * 60,
+        end_minute: 7 * 60,
+        only_when_system_idle: false,
+        idle_minutes: 10,
+        pause_during_card_backup: true,
+      },
       webdav: {
         enabled: false,
         preset: "open_list",
@@ -458,6 +467,11 @@ export function installMock() {
     },
     cloud_scan_local: () => {
       cloudSnap = { ...cloudSnap, pending_count: cloudSnap.pending_count + 5, state: "uploading" };
+      emit("cloud-progress", cloudSnap);
+      emit("multi-cloud-progress", buildMultiCloud());
+    },
+    cloud_upload_now: () => {
+      cloudSnap = { ...cloudSnap, paused: false, state: cloudSnap.pending_count > 0 ? "uploading" : "idle" };
       emit("cloud-progress", cloudSnap);
       emit("multi-cloud-progress", buildMultiCloud());
     },

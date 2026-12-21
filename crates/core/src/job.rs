@@ -627,6 +627,9 @@ impl Runner {
         }
         self.progress.finish(true, ejected, eject_error.clone());
         self.progress.set_state(JobState::Done);
+        if let Some(mgr) = &self.cloud_manager {
+            mgr.wake_all();
+        }
         self.completed.insert(job.card_id.clone(), Instant::now());
         let _ = self.notify.send(Notice::Done {
             card: job.name.clone(),
