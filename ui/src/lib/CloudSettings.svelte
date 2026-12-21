@@ -845,6 +845,25 @@
         </select>
       </div>
 
+      {#if selected === "google_drive"}
+        <div class="row">
+          <div class="col">
+            <span>{m.settings.cloud.concurrencyLabel}</span>
+            <span class="small muted">{m.settings.cloud.concurrencySub}</span>
+          </div>
+          <select
+            class="select"
+            aria-label={m.settings.cloud.concurrencyLabel}
+            value={String(cfg.gdrive.upload_concurrency ?? 3)}
+            onchange={(e) => updateGdrive({ upload_concurrency: Number(e.currentTarget.value) })}
+          >
+            {#each [1, 2, 3, 4] as n (n)}
+              <option value={String(n)}>{m.settings.cloud.concurrencyOption(n)}</option>
+            {/each}
+          </select>
+        </div>
+      {/if}
+
       <div class="row stack">
         <div class="col">
           <span>{selected === "s3" ? txt("对象键前缀（Prefix）", "オブジェクトプレフィックス", "Key Prefix") : m.settings.cloud.rootFolderLabel}</span>

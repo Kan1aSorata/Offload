@@ -843,4 +843,29 @@ mod tests {
         assert_eq!(stats.pending_bytes, 500);
         assert!(matches!(crx.try_recv(), Ok(CloudCommand::Wake)));
     }
+
+    #[test]
+    fn enqueues_to_multiple_cloud_providers_with_independent_filters() {
+        let card = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (mut r, _nrx, _progress) = setup(card.path(), target.path());
+        {
+            let mut cfg = r.cfg.write().unwrap();
+            cfg.cloud.baidu_pan.enabled = true;
+            cfg.cloud.baidu_pan.filter = crate::config::CloudUploadFilter::PhotosOnly;
+            cfg.cloud.webdav.enabled = true;
+            cfg.cloud.webdav.filter = crate::config::CloudUploadFilter::PhotosAndRaw;
+            cfg.cloud.s3.enabled = true;
+            cfg.cloud.s3.filter = crate::config::CloudUploadFilter::AllMedia;
+        }
+        fs::write(card.path().join("DCIM/100CANON/IMG_0001.JPG"), vec![1u8; 500]).unwrap();
+        fs::write(card.path().join("DCIM/100CANON/IMG_0001.CR3"), vec![2u8; 800]).unwrap();
+        fs::write(card.path().join("DCIM/100CANON/MVI_0001.MP4"), vec![3u8; 1200]).unwrap();
+
+        assert!(matches!(r.run_job(&job(card.path())), Outcome::Finished));
+        assert_eq!(r.manifest.cloud_upload_stats("baidu_pan").unwrap().pending, 1);
+        assert_eq!(r.manifest.cloud_upload_stats("webdav").unwrap().pending, 2);
+        assert_eq!(r.manifest.cloud_upload_stats("s3").unwrap().pending, 3);
+        assert_eq!(r.manifest.cloud_upload_stats("google_drive").unwrap().pending, 0);
+    }
 }
