@@ -2,6 +2,7 @@
 //!
 //! 主链：VolumeWatcher → CardDetector → JobQueue → Planner → CopyEngine → Manifest → Ejector
 
+pub mod cloud;
 pub mod config;
 pub mod copier;
 pub mod detector;
@@ -15,8 +16,17 @@ pub mod platform;
 pub mod progress;
 pub mod service;
 
-pub use config::{CloudUploadFilter, Config, FolderLayout, GoogleDriveConfig, PopoverDensity};
-pub use gdrive::{CloudCommand, CloudProgress, CloudSnapshot, CloudState, DriveAbout};
+pub use cloud::{
+    AuthKind, CloudAbout, CloudAccountStatus, CloudCommand, CloudError, CloudManager, CloudProgress,
+    CloudProvider, CloudProviderId, CloudSnapshot, CloudState, MultiCloudNotifier,
+    MultiCloudSnapshot, UploadedFile,
+};
+pub use config::{
+    AliyunDriveConfig, AliyunDriveSpace, BaiduPanConfig, CloudProvidersConfig, CloudUploadFilter,
+    Config, DropboxConfig, FolderLayout, GoogleDriveConfig, OneDriveConfig, PopoverDensity,
+    S3Config, S3Preset, WebDavConfig, WebDavPreset,
+};
+pub use gdrive::DriveAbout;
 pub use i18n::{Language, Locale};
 pub use job::{Command, Job, Notice};
 pub use layout::{FolderTemplate, TemplateError};

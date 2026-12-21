@@ -99,6 +99,7 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 
 - **macOS**：ユニバーサルビルド・署名・公証を行い `Offload.dmg` を生成
 - **Windows**：x64 NSIS インストーラーをビルドし、**SignPath Foundation** で署名（設定時）して `Offload-Setup.exe` を生成
+- **アプリ内自動アップデート**：公証済み `Offload.app.tar.gz` と署名済み `Offload-Setup.exe` に Tauri 署名を付与し、`latest.json` を公開
 
 通常のプッシュおよび PR では `.github/workflows/ci.yml` が `macos-latest` と `windows-latest` の両方でテストと型チェックを実行します。
 
@@ -129,6 +130,15 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 2. 承認後、[SignPath GitHub App](https://github.com/apps/signpath) をリポジトリにインストールし、SignPath 側で Trusted Build System に `GitHub.com` を紐付けます。
 3. SignPath の Artifact Configuration でアップロードされた ZIP 内の `Offload-Setup.exe` に対する Authenticode 署名（および `ProductName = Offload` のメタデータ制限）を設定します。
 4. `release.yml` は `SIGNPATH_API_TOKEN` と `SIGNPATH_ORGANIZATION_ID` の両方が設定されている場合に SignPath へ署名リクエストを送信し、最大 30 分間手動承認を待機したうえで `signtool verify /pa /v` で検証します。両方未設定の場合は警告を出して未署名ビルドを生成し、片方のみ設定されている場合はエラー終了します。
+
+**初回設定（アプリ内自動アップデート）**：GitHub リポジトリの **Settings › Secrets and variables › Actions** に以下を登録します（対応する公開鍵は `src-tauri/tauri.conf.json` に設定済みです）：
+
+| 名前 | 内容 |
+| --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | Tauri アップデータ秘密鍵ファイルの内容（`pnpm tauri signer generate` で生成） |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 秘密鍵のパスワード（パスワードなしで生成した場合は不要） |
+
+`TAURI_SIGNING_PRIVATE_KEY` を設定すると、`release.yml` が macOS 公証後・Windows SignPath 署名後の成果物へ `--app-version` 付きで署名し、`latest.json` を生成してアップロードします。
 
 **新バージョンのリリース手順**：
 

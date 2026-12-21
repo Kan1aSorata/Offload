@@ -2,17 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
-use offload_core::gdrive::{self, CloudSnapshot, DriveAbout};
+use offload_core::cloud::{self, CloudAccountStatus, CloudProviderId, CloudSnapshot, MultiCloudSnapshot};
+use offload_core::gdrive;
 use offload_core::manifest::{self, CloudUploadRow, JobRow};
 use offload_core::platform::{self, VolumeInfo};
-use offload_core::{Command, Config, FailReason, GoogleDriveConfig, Locale, Snapshot};
+use offload_core::{Command, Config, FailReason, Locale, Snapshot};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::{settings, tray, AppState, ONBOARDING, POPOVER, SETTINGS};
+use crate::{settings, tray, updater, AppState, ONBOARDING, POPOVER, SETTINGS};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -269,6 +270,10 @@ pub fn show_window(app: &AppHandle, label: &str) {
     open_or_create_window(app, label, None);
 }
 
+pub fn open_settings_page(app: &AppHandle, page: Option<&str>) {
+    open_or_create_window(app, SETTINGS, page);
+}
+
 #[tauri::command]
 pub fn open_settings(app: AppHandle, page: Option<String>) {
     tray::hide_popover(&app);
@@ -379,19 +384,7 @@ pub fn quit(app: AppHandle) {
     app.exit(0);
 }
 
-// —— Google Drive 云端同步 ——
-
-#[derive(Serialize)]
-pub struct CloudAccountStatus {
-    pub connected: bool,
-    pub has_builtin_credentials: bool,
-    pub has_credentials: bool,
-    pub scope: &'static str,
-    pub email: Option<String>,
-    pub display_name: Option<String>,
-    pub quota_limit: Option<u64>,
-    pub quota_usage: Option<u64>,
-}
+// —— 多云盘同步（统一命令 + 兼容旧 Google Drive 命令） ——
 
 #[derive(Serialize)]
 pub struct CloudConnectResult {
@@ -405,73 +398,167 @@ pub fn get_cloud_state(state: State<AppState>) -> CloudSnapshot {
 }
 
 #[tauri::command]
-pub async fn gdrive_status(state: State<'_, AppState>) -> CmdResult<CloudAccountStatus> {
-    let cfg = state.service.config();
-    let store = state.service.token_store();
-    let has_token = store.load().ok().flatten().is_some();
-    let about: DriveAbout = if has_token {
-        gdrive::fetch_account_about(&cfg.gdrive, store).await.unwrap_or_default()
-    } else {
-        DriveAbout::default()
-    };
-    Ok(CloudAccountStatus {
-        connected: has_token,
-        has_builtin_credentials: GoogleDriveConfig::has_builtin_credentials(),
-        has_credentials: cfg.gdrive.has_credentials(),
-        scope: gdrive::DRIVE_FILE_SCOPE,
-        email: about.email.or(cfg.gdrive.account_email),
-        display_name: about.display_name.or(cfg.gdrive.account_name),
-        quota_limit: about.quota_limit,
-        quota_usage: about.quota_usage,
-    })
+pub fn get_multi_cloud_state(state: State<AppState>) -> MultiCloudSnapshot {
+    state.service.multi_cloud_snapshot()
 }
 
 #[tauri::command]
-pub async fn gdrive_connect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<CloudConnectResult> {
+pub async fn cloud_statuses(state: State<'_, AppState>, fetch_remote: Option<bool>) -> CmdResult<Vec<CloudAccountStatus>> {
+    let cfg = state.service.config();
+    let remote = fetch_remote.unwrap_or(false);
+    let mut out = Vec::with_capacity(CloudProviderId::ALL.len());
+    for &id in CloudProviderId::ALL {
+        let store = state.service.token_store_of(id);
+        out.push(cloud::fetch_provider_status(id, &cfg, store, remote).await);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn cloud_provider_status(state: State<'_, AppState>, provider: CloudProviderId) -> CmdResult<CloudAccountStatus> {
+    let cfg = state.service.config();
+    let store = state.service.token_store_of(provider);
+    Ok(cloud::fetch_provider_status(provider, &cfg, store, true).await)
+}
+
+#[tauri::command]
+pub async fn cloud_connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: CloudProviderId,
+) -> CmdResult<CloudConnectResult> {
     let cfg = state.service.config();
     let locale = cfg.locale();
-    let store = state.service.token_store();
+    let store = state.service.token_store_of(provider);
     let opener_app = app.clone();
 
-    let about = gdrive::connect_account(&cfg.gdrive, store, locale, move |url| {
+    let about = cloud::connect_provider(provider, &cfg, store.clone(), locale, move |url| {
         opener_app.opener().open_url(url, None::<&str>).map_err(|e| anyhow::anyhow!("{e}"))
     })
     .await
     .map_err(err)?;
 
     let mut next = state.service.config();
-    next.gdrive.enabled = true;
-    next.gdrive.account_email = about.email.clone().or(next.gdrive.account_email);
-    next.gdrive.account_name = about.display_name.clone().or(next.gdrive.account_name);
-    next.gdrive.root_folder_id = None;
+    match provider {
+        CloudProviderId::GoogleDrive => {
+            next.gdrive.enabled = true;
+            next.gdrive.account_email = about.email.clone().or(next.gdrive.account_email);
+            next.gdrive.account_name = about.display_name.clone().or(next.gdrive.account_name);
+            next.gdrive.root_folder_id = None;
+        }
+        CloudProviderId::Webdav => {
+            next.cloud.webdav.enabled = true;
+        }
+        CloudProviderId::S3 => {
+            next.cloud.s3.enabled = true;
+        }
+        CloudProviderId::OneDrive => {
+            next.cloud.onedrive.enabled = true;
+            next.cloud.onedrive.account_email = about.email.clone().or(next.cloud.onedrive.account_email);
+            next.cloud.onedrive.account_name = about.display_name.clone().or(next.cloud.onedrive.account_name);
+        }
+        CloudProviderId::BaiduPan => {
+            next.cloud.baidu_pan.enabled = true;
+            next.cloud.baidu_pan.account_name = about.display_name.clone().or(next.cloud.baidu_pan.account_name);
+            if let Some(vip) = about.extra.as_ref().and_then(|v| v.get("vip_type")).and_then(|v| v.as_u64()) {
+                next.cloud.baidu_pan.vip_type = Some(vip as u8);
+            }
+        }
+        CloudProviderId::AliyunDrive => {
+            next.cloud.aliyun_drive.enabled = true;
+            next.cloud.aliyun_drive.account_name = about.display_name.clone().or(next.cloud.aliyun_drive.account_name);
+            if let Some(did) = about.extra.as_ref().and_then(|v| v.get("drive_id")).and_then(|v| v.as_str()) {
+                next.cloud.aliyun_drive.drive_id = Some(did.to_string());
+            }
+            next.cloud.aliyun_drive.root_folder_id = None;
+        }
+        CloudProviderId::Dropbox => {
+            next.cloud.dropbox.enabled = true;
+            next.cloud.dropbox.account_email = about.email.clone().or(next.cloud.dropbox.account_email);
+            next.cloud.dropbox.account_name = about.display_name.clone().or(next.cloud.dropbox.account_name);
+        }
+    }
     let saved = apply_config(&app, &state, next)?;
-    state.service.cloud_notify_changed();
+    state.service.cloud_notify_provider_changed(provider);
 
-    let status = CloudAccountStatus {
-        connected: true,
-        has_builtin_credentials: GoogleDriveConfig::has_builtin_credentials(),
-        has_credentials: saved.gdrive.has_credentials(),
-        scope: gdrive::DRIVE_FILE_SCOPE,
-        email: saved.gdrive.account_email.clone(),
-        display_name: saved.gdrive.account_name.clone(),
-        quota_limit: about.quota_limit,
-        quota_usage: about.quota_usage,
-    };
+    let mut status = cloud::fetch_provider_status(provider, &saved, store, false).await;
+    status.connected = true;
+    status.quota_limit = about.quota_limit.or(status.quota_limit);
+    status.quota_usage = about.quota_usage.or(status.quota_usage);
+    if about.email.is_some() {
+        status.email = about.email;
+    }
+    if about.display_name.is_some() {
+        status.display_name = about.display_name;
+    }
     Ok(CloudConnectResult { config: saved, status })
 }
 
 #[tauri::command]
-pub async fn gdrive_disconnect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Config> {
-    let store = state.service.token_store();
-    state.service.cloud_disconnect();
-    gdrive::revoke_stored_token(store).await;
+pub async fn cloud_disconnect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: CloudProviderId,
+) -> CmdResult<Config> {
+    let store = state.service.token_store_of(provider);
+    state.service.cloud_disconnect_provider(provider);
+    cloud::revoke_provider_token(provider, store).await;
 
     let mut next = state.service.config();
-    next.gdrive.enabled = false;
-    next.gdrive.account_email = None;
-    next.gdrive.account_name = None;
-    next.gdrive.root_folder_id = None;
+    match provider {
+        CloudProviderId::GoogleDrive => {
+            next.gdrive.enabled = false;
+            next.gdrive.account_email = None;
+            next.gdrive.account_name = None;
+            next.gdrive.root_folder_id = None;
+        }
+        CloudProviderId::Webdav => {
+            next.cloud.webdav.enabled = false;
+            next.cloud.webdav.password = None;
+            next.cloud.webdav.bearer_token = None;
+        }
+        CloudProviderId::S3 => {
+            next.cloud.s3.enabled = false;
+            next.cloud.s3.secret_access_key = None;
+        }
+        CloudProviderId::OneDrive => {
+            next.cloud.onedrive.enabled = false;
+            next.cloud.onedrive.account_email = None;
+            next.cloud.onedrive.account_name = None;
+        }
+        CloudProviderId::BaiduPan => {
+            next.cloud.baidu_pan.enabled = false;
+            next.cloud.baidu_pan.account_name = None;
+            next.cloud.baidu_pan.vip_type = None;
+        }
+        CloudProviderId::AliyunDrive => {
+            next.cloud.aliyun_drive.enabled = false;
+            next.cloud.aliyun_drive.account_name = None;
+            next.cloud.aliyun_drive.drive_id = None;
+            next.cloud.aliyun_drive.root_folder_id = None;
+        }
+        CloudProviderId::Dropbox => {
+            next.cloud.dropbox.enabled = false;
+            next.cloud.dropbox.account_email = None;
+            next.cloud.dropbox.account_name = None;
+        }
+    }
     apply_config(&app, &state, next)
+}
+
+#[tauri::command]
+pub async fn gdrive_status(state: State<'_, AppState>) -> CmdResult<CloudAccountStatus> {
+    cloud_provider_status(state, CloudProviderId::GoogleDrive).await
+}
+
+#[tauri::command]
+pub async fn gdrive_connect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<CloudConnectResult> {
+    cloud_connect(app, state, CloudProviderId::GoogleDrive).await
+}
+
+#[tauri::command]
+pub async fn gdrive_disconnect(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Config> {
+    cloud_disconnect(app, state, CloudProviderId::GoogleDrive).await
 }
 
 #[tauri::command]
@@ -502,34 +589,80 @@ pub async fn gdrive_import_credentials(app: AppHandle, state: State<'_, AppState
 }
 
 #[tauri::command]
-pub fn cloud_pause(state: State<AppState>) {
-    state.service.cloud_pause();
+pub fn cloud_pause(state: State<AppState>, provider: Option<CloudProviderId>) {
+    match provider {
+        Some(id) => state.service.cloud_pause_provider(id),
+        None => state.service.cloud_manager.pause_all(),
+    }
 }
 
 #[tauri::command]
-pub fn cloud_resume(state: State<AppState>) {
-    state.service.cloud_resume();
+pub fn cloud_resume(state: State<AppState>, provider: Option<CloudProviderId>) {
+    match provider {
+        Some(id) => state.service.cloud_resume_provider(id),
+        None => state.service.cloud_manager.resume_all(),
+    }
 }
 
 #[tauri::command]
-pub fn cloud_retry(state: State<AppState>) {
-    state.service.cloud_retry();
+pub fn cloud_retry(state: State<AppState>, provider: Option<CloudProviderId>) {
+    match provider {
+        Some(id) => state.service.cloud_retry_provider(id),
+        None => state.service.cloud_manager.retry_all(),
+    }
 }
 
 #[tauri::command]
-pub fn cloud_scan_local(state: State<AppState>) {
-    state.service.cloud_scan_local();
+pub fn cloud_scan_local(state: State<AppState>, provider: Option<CloudProviderId>) {
+    match provider {
+        Some(id) => state.service.cloud_scan_local_provider(id),
+        None => {
+            for (id, _) in state.service.config().enabled_cloud_providers() {
+                state.service.cloud_scan_local_provider(id);
+            }
+        }
+    }
 }
 
 #[tauri::command]
-pub async fn recent_cloud_uploads(state: State<'_, AppState>, limit: Option<u32>) -> CmdResult<Vec<CloudUploadRow>> {
+pub async fn recent_cloud_uploads(
+    state: State<'_, AppState>,
+    provider: Option<CloudProviderId>,
+    limit: Option<u32>,
+) -> CmdResult<Vec<CloudUploadRow>> {
     let path = state.service.manifest_path();
     let lim = limit.unwrap_or(20);
+    let p = provider.unwrap_or(CloudProviderId::GoogleDrive).as_str().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         manifest::Manifest::open_readonly(&path)
-            .and_then(|m| m.recent_cloud_uploads(gdrive::PROVIDER, lim))
+            .and_then(|m| m.recent_cloud_uploads(&p, lim))
             .unwrap_or_default()
     })
     .await
     .map_err(err)
+}
+
+// —— 应用内自动更新 ——
+
+#[tauri::command]
+pub fn get_update_state(updater_mgr: State<updater::UpdateManager>) -> updater::UpdateSnapshot {
+    updater_mgr.snapshot()
+}
+
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> updater::UpdateSnapshot {
+    updater::check_for_updates(&app, false).await
+}
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> CmdResult<()> {
+    updater::install_update(&app).await
+}
+
+#[tauri::command]
+pub fn skip_update_version(app: AppHandle, state: State<AppState>, version: String) -> CmdResult<Config> {
+    let mut cfg = state.service.config();
+    let trimmed = version.trim();
+    cfg.skipped_update_version = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    apply_config(&app, &state, cfg)
 }

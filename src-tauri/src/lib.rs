@@ -3,11 +3,12 @@
 mod commands;
 mod settings;
 mod tray;
+mod updater;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use offload_core::{manifest, CloudSnapshot, Notice, Service, Snapshot};
+use offload_core::{manifest, CloudProviderId, CloudSnapshot, MultiCloudSnapshot, Notice, Service, Snapshot};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
@@ -41,6 +42,7 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_positioner::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // 不在 Dock 显示图标
             #[cfg(target_os = "macos")]
@@ -57,11 +59,13 @@ pub fn run() {
                 popover_hidden_at: Mutex::new(None),
                 popover_anchor: Mutex::new(tray::PopoverAnchor::default_for_os()),
             });
+            app.manage(updater::UpdateManager::new(app.package_info().version.to_string()));
 
             tray::create(app.handle(), cfg.locale())?;
             spawn_notice_forwarder(app.handle().clone(), notice_rx);
             spawn_progress_pump(app.handle().clone());
             spawn_cloud_progress_pump(app.handle().clone());
+            updater::spawn_background_checker(app.handle().clone());
             wire_windows(app.handle());
 
             if !cfg.onboarded {
@@ -93,6 +97,11 @@ pub fn run() {
             commands::app_info,
             commands::quit,
             commands::get_cloud_state,
+            commands::get_multi_cloud_state,
+            commands::cloud_statuses,
+            commands::cloud_provider_status,
+            commands::cloud_connect,
+            commands::cloud_disconnect,
             commands::gdrive_status,
             commands::gdrive_connect,
             commands::gdrive_disconnect,
@@ -102,6 +111,10 @@ pub fn run() {
             commands::cloud_retry,
             commands::cloud_scan_local,
             commands::recent_cloud_uploads,
+            commands::get_update_state,
+            commands::check_for_updates,
+            commands::install_update,
+            commands::skip_update_version,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Offload");
@@ -144,7 +157,7 @@ fn spawn_notice_forwarder(app: tauri::AppHandle, rx: crossbeam_channel::Receiver
 }
 
 /// 只向当前存在且可见的窗口发事件，避免在后台唤醒隐藏的 WebView
-fn emit_visible<S: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: &S) {
+pub(crate) fn emit_visible<S: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: &S) {
     for label in [POPOVER, SETTINGS, ONBOARDING] {
         if let Some(w) = app.get_webview_window(label) {
             if w.is_visible().unwrap_or(false) {
@@ -210,27 +223,36 @@ fn spawn_cloud_progress_pump(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("cloud-progress-pump".into())
         .spawn(move || {
-            let progress = app.state::<AppState>().service.cloud_progress.clone();
-            let mut last_snap: Option<CloudSnapshot> = None;
-            let (mut ver, mut snap) = progress.snapshot_versioned();
+            let mgr = app.state::<AppState>().service.cloud_manager.clone();
+            let notifier = mgr.notifier();
+            let mut last_multi: Option<MultiCloudSnapshot> = None;
+            let mut last_gdrive: Option<CloudSnapshot> = None;
+            let (mut ver, mut multi) = mgr.snapshot_all_versioned();
 
             loop {
-                if last_snap.as_ref() != Some(&snap) {
-                    emit_visible(&app, "cloud-progress", &snap);
-                    last_snap = Some(snap.clone());
+                if last_multi.as_ref() != Some(&multi) {
+                    emit_visible(&app, "multi-cloud-progress", &multi);
+                    if let Some(gd) = multi.get(CloudProviderId::GoogleDrive) {
+                        if last_gdrive.as_ref() != Some(gd) {
+                            emit_visible(&app, "cloud-progress", gd);
+                            last_gdrive = Some(gd.clone());
+                        }
+                    }
+                    last_multi = Some(multi.clone());
                 }
 
-                if snap.state.is_active() && !snap.paused {
+                if multi.is_any_active() {
                     std::thread::sleep(Duration::from_millis(250));
-                    if progress.is_stopped() {
+                    if notifier.is_stopped() {
                         break;
                     }
-                    (ver, snap) = progress.snapshot_versioned();
+                    (ver, multi) = mgr.snapshot_all_versioned();
                 } else {
-                    let Some(next) = progress.wait_change(ver) else {
+                    let Some(next_ver) = notifier.wait_change(ver) else {
                         break;
                     };
-                    (ver, snap) = next;
+                    ver = next_ver;
+                    multi = mgr.snapshot_all();
                 }
             }
         })

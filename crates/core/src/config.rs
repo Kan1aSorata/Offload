@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cloud::CloudProviderId;
 use crate::i18n::{Language, Locale};
 use crate::layout::{FolderTemplate, TemplateError, DEFAULT_TEMPLATE};
 
@@ -73,6 +74,8 @@ pub struct GoogleDriveConfig {
     pub root_folder_id: Option<String>,
     /// 自动上传的文件类型范围
     pub filter: CloudUploadFilter,
+    /// 并发上传文件数（1–4，默认 3；过大易触发 Google Drive API 频控）
+    pub upload_concurrency: u8,
     /// 可选自定义 Google OAuth Desktop Client ID（留空时回退编译期内置值）
     pub client_id: Option<String>,
     /// 可选自定义 Google OAuth Desktop Client Secret（留空时回退编译期内置值）
@@ -90,6 +93,7 @@ impl Default for GoogleDriveConfig {
             root_folder_name: "Offload".to_string(),
             root_folder_id: None,
             filter: CloudUploadFilter::PhotosOnly,
+            upload_concurrency: Self::DEFAULT_UPLOAD_CONCURRENCY,
             client_id: None,
             client_secret: None,
             account_email: None,
@@ -100,6 +104,8 @@ impl Default for GoogleDriveConfig {
 
 impl GoogleDriveConfig {
     pub const DEFAULT_ROOT_FOLDER: &'static str = "Offload";
+    pub const DEFAULT_UPLOAD_CONCURRENCY: u8 = 3;
+    pub const MAX_UPLOAD_CONCURRENCY: u8 = 4;
 
     fn non_empty(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|s| !s.is_empty())
@@ -137,6 +143,444 @@ impl GoogleDriveConfig {
     pub fn effective_root_folder_name(&self) -> &str {
         Self::non_empty(Some(&self.root_folder_name)).unwrap_or(Self::DEFAULT_ROOT_FOLDER)
     }
+
+    /// 将云端根目录配置拆分为多层目录段（支持 `Photos/Camera/Offload`），空白时回退 `["Offload"]`
+    pub fn root_folder_segments(&self) -> Vec<String> {
+        let segs: Vec<String> = self
+            .root_folder_name
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .map(str::to_string)
+            .collect();
+        if segs.is_empty() {
+            vec![Self::DEFAULT_ROOT_FOLDER.to_string()]
+        } else {
+            segs
+        }
+    }
+
+    /// 实际生效的并发上传数（限制在 1..=4）
+    pub fn effective_upload_concurrency(&self) -> usize {
+        self.upload_concurrency.clamp(1, Self::MAX_UPLOAD_CONCURRENCY) as usize
+    }
+}
+
+fn non_empty_opt(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// WebDAV 常用服务预设（用于前端一键填充默认地址或提示）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDavPreset {
+    #[default]
+    Custom,
+    OpenList,
+    Synology,
+    FnOs,
+    ZSpace,
+    Ugreen,
+    Jianguoyun,
+    Nextcloud,
+}
+
+/// WebDAV 自动备份配置（覆盖 NAS、坚果云、Nextcloud 及 OpenList 挂载的夸克/115 等）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebDavConfig {
+    pub enabled: bool,
+    pub preset: WebDavPreset,
+    /// WebDAV 服务基础地址，如 `https://dav.jianguoyun.com/dav/` 或 `http://192.168.1.10:5244/dav`
+    pub endpoint_url: String,
+    pub username: String,
+    /// 密码或应用专用密码（也可通过连接时存入钥匙串）
+    pub password: Option<String>,
+    /// 可选 Bearer Token（优先于 Basic 鉴权）
+    pub bearer_token: Option<String>,
+    /// 远端根子目录（如 `Offload` 或 `Quark/Photos`）
+    pub root_path: String,
+    pub filter: CloudUploadFilter,
+}
+
+impl Default for WebDavConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: WebDavPreset::Custom,
+            endpoint_url: String::new(),
+            username: String::new(),
+            password: None,
+            bearer_token: None,
+            root_path: "Offload".to_string(),
+            filter: CloudUploadFilter::PhotosOnly,
+        }
+    }
+}
+
+impl WebDavConfig {
+    pub fn has_credentials(&self) -> bool {
+        !self.endpoint_url.trim().is_empty()
+    }
+
+    pub fn effective_root_path(&self) -> &str {
+        self.root_path.trim().trim_matches('/')
+    }
+}
+
+/// S3 兼容对象存储常用服务预设
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum S3Preset {
+    #[default]
+    CloudflareR2,
+    BackblazeB2,
+    AliyunOss,
+    TencentCos,
+    Qiniu,
+    AwsS3,
+    Minio,
+    Custom,
+}
+
+/// S3 兼容对象存储配置（覆盖 R2 / B2 / 阿里云 OSS / 腾讯云 COS / 七牛 / AWS S3 / MinIO）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3Config {
+    pub enabled: bool,
+    pub preset: S3Preset,
+    /// 服务端点 URL，如 `https://<accountid>.r2.cloudflarestorage.com`
+    pub endpoint: String,
+    /// 区域，如 `auto`、`us-east-1`、`cn-hangzhou`、`ap-shanghai`
+    pub region: String,
+    /// 存储桶名称
+    pub bucket: String,
+    /// 对象键前缀（如 `Offload`）
+    pub prefix: String,
+    pub access_key_id: String,
+    pub secret_access_key: Option<String>,
+    /// `true` 使用 Path-Style (`endpoint/bucket/key`)，`false` 使用 Virtual-Host (`bucket.endpoint/key`)
+    pub path_style: bool,
+    pub filter: CloudUploadFilter,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: S3Preset::CloudflareR2,
+            endpoint: String::new(),
+            region: "auto".to_string(),
+            bucket: String::new(),
+            prefix: "Offload".to_string(),
+            access_key_id: String::new(),
+            secret_access_key: None,
+            path_style: true,
+            filter: CloudUploadFilter::PhotosOnly,
+        }
+    }
+}
+
+impl S3Config {
+    pub fn has_credentials(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+            && !self.bucket.trim().is_empty()
+            && !self.access_key_id.trim().is_empty()
+    }
+
+    pub fn effective_region(&self) -> &str {
+        non_empty_opt(Some(&self.region)).unwrap_or("us-east-1")
+    }
+
+    pub fn effective_prefix(&self) -> &str {
+        self.prefix.trim().trim_matches('/')
+    }
+}
+
+/// OneDrive (Microsoft Graph API) 配置（OAuth 2.0 + PKCE，无需 Client Secret）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OneDriveConfig {
+    pub enabled: bool,
+    /// `true` 使用 `Files.ReadWrite.AppFolder` 应用沙箱目录；`false` 写入根目录下的 `root_folder`
+    pub use_app_folder: bool,
+    pub root_folder: String,
+    pub filter: CloudUploadFilter,
+    pub client_id: Option<String>,
+    /// Microsoft Entra 租户（默认 `common`，兼容个人账号与工作/学校账号）
+    pub tenant: String,
+    pub account_email: Option<String>,
+    pub account_name: Option<String>,
+}
+
+impl Default for OneDriveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_app_folder: true,
+            root_folder: "Offload".to_string(),
+            filter: CloudUploadFilter::PhotosOnly,
+            client_id: None,
+            tenant: "common".to_string(),
+            account_email: None,
+            account_name: None,
+        }
+    }
+}
+
+impl OneDriveConfig {
+    pub fn builtin_client_id() -> Option<&'static str> {
+        non_empty_opt(option_env!("OFFLOAD_ONEDRIVE_CLIENT_ID"))
+    }
+
+    pub fn has_builtin_credentials() -> bool {
+        Self::builtin_client_id().is_some()
+    }
+
+    pub fn effective_client_id(&self) -> Option<&str> {
+        non_empty_opt(self.client_id.as_deref()).or_else(|| Self::builtin_client_id())
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        self.effective_client_id().is_some()
+    }
+
+    pub fn effective_tenant(&self) -> &str {
+        non_empty_opt(Some(&self.tenant)).unwrap_or("common")
+    }
+
+    pub fn effective_root_folder(&self) -> &str {
+        self.root_folder.trim().trim_matches('/')
+    }
+}
+
+/// 百度网盘开放平台配置（OAuth 2.0，严格写入 `/apps/<app_name>/` 沙箱目录）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BaiduPanConfig {
+    pub enabled: bool,
+    /// 百度开放平台应用目录名，对应 `/apps/<app_name>/`
+    pub app_name: String,
+    /// `/apps/<app_name>/` 下的可选子目录
+    pub root_folder: String,
+    pub filter: CloudUploadFilter,
+    /// 百度开放平台 AppKey
+    pub client_id: Option<String>,
+    /// 百度开放平台 SecretKey
+    pub client_secret: Option<String>,
+    pub account_name: Option<String>,
+    /// 0 = 普通用户 (4GB), 1 = 普通会员 (10GB), 2 = 超级会员 (20GB)
+    pub vip_type: Option<u8>,
+}
+
+impl Default for BaiduPanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            app_name: "Offload".to_string(),
+            root_folder: String::new(),
+            filter: CloudUploadFilter::PhotosOnly,
+            client_id: None,
+            client_secret: None,
+            account_name: None,
+            vip_type: None,
+        }
+    }
+}
+
+impl BaiduPanConfig {
+    pub fn builtin_client_id() -> Option<&'static str> {
+        non_empty_opt(option_env!("OFFLOAD_BAIDU_CLIENT_ID"))
+    }
+
+    pub fn builtin_client_secret() -> Option<&'static str> {
+        non_empty_opt(option_env!("OFFLOAD_BAIDU_CLIENT_SECRET"))
+    }
+
+    pub fn has_builtin_credentials() -> bool {
+        Self::builtin_client_id().is_some() && Self::builtin_client_secret().is_some()
+    }
+
+    pub fn effective_client_id(&self) -> Option<&str> {
+        non_empty_opt(self.client_id.as_deref()).or_else(|| Self::builtin_client_id())
+    }
+
+    pub fn effective_client_secret(&self) -> Option<&str> {
+        if non_empty_opt(self.client_id.as_deref()).is_some() {
+            non_empty_opt(self.client_secret.as_deref())
+        } else {
+            non_empty_opt(self.client_secret.as_deref()).or_else(|| Self::builtin_client_secret())
+        }
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        self.effective_client_id().is_some() && self.effective_client_secret().is_some()
+    }
+
+    pub fn effective_app_name(&self) -> &str {
+        non_empty_opt(Some(&self.app_name)).unwrap_or("Offload").trim_matches('/')
+    }
+
+    pub fn effective_root_folder(&self) -> &str {
+        self.root_folder.trim().trim_matches('/')
+    }
+
+    /// 按会员等级推算单文件大小上限（字节）
+    pub fn max_file_size(&self) -> u64 {
+        const GB: u64 = 1024 * 1024 * 1024;
+        match self.vip_type {
+            Some(2) => 20 * GB,
+            Some(1) => 10 * GB,
+            _ => 4 * GB,
+        }
+    }
+}
+
+/// 阿里云盘目标空间类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AliyunDriveSpace {
+    #[default]
+    Backup,
+    Resource,
+}
+
+/// 阿里云盘 OpenAPI 配置（OAuth 2.0 + SHA1 秒传 + 多片直传）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AliyunDriveConfig {
+    pub enabled: bool,
+    pub drive_space: AliyunDriveSpace,
+    pub root_folder: String,
+    pub drive_id: Option<String>,
+    pub root_folder_id: Option<String>,
+    pub filter: CloudUploadFilter,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub account_name: Option<String>,
+}
+
+impl Default for AliyunDriveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            drive_space: AliyunDriveSpace::Backup,
+            root_folder: "Offload".to_string(),
+            drive_id: None,
+            root_folder_id: None,
+            filter: CloudUploadFilter::PhotosOnly,
+            client_id: None,
+            client_secret: None,
+            account_name: None,
+        }
+    }
+}
+
+impl AliyunDriveConfig {
+    pub fn builtin_client_id() -> Option<&'static str> {
+        non_empty_opt(option_env!("OFFLOAD_ALIYUN_CLIENT_ID"))
+    }
+
+    pub fn builtin_client_secret() -> Option<&'static str> {
+        non_empty_opt(option_env!("OFFLOAD_ALIYUN_CLIENT_SECRET"))
+    }
+
+    pub fn has_builtin_credentials() -> bool {
+        Self::builtin_client_id().is_some()
+    }
+
+    pub fn effective_client_id(&self) -> Option<&str> {
+        non_empty_opt(self.client_id.as_deref()).or_else(|| Self::builtin_client_id())
+    }
+
+    pub fn effective_client_secret(&self) -> Option<&str> {
+        if non_empty_opt(self.client_id.as_deref()).is_some() {
+            non_empty_opt(self.client_secret.as_deref())
+        } else {
+            non_empty_opt(self.client_secret.as_deref()).or_else(|| Self::builtin_client_secret())
+        }
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        self.effective_client_id().is_some()
+    }
+
+    pub fn effective_root_folder(&self) -> &str {
+        non_empty_opt(Some(&self.root_folder)).unwrap_or("Offload").trim_matches('/')
+    }
+}
+
+/// Dropbox API v2 配置（OAuth 2.0 + PKCE，无需 Client Secret）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DropboxConfig {
+    pub enabled: bool,
+    pub root_folder: String,
+    pub filter: CloudUploadFilter,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub account_email: Option<String>,
+    pub account_name: Option<String>,
+}
+
+impl Default for DropboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            root_folder: "Offload".to_string(),
+            filter: CloudUploadFilter::PhotosOnly,
+            client_id: None,
+            client_secret: None,
+            account_email: None,
+            account_name: None,
+        }
+    }
+}
+
+impl DropboxConfig {
+    pub fn builtin_client_id() -> Option<&'static str> {
+        non_empty_opt(option_env!("OFFLOAD_DROPBOX_CLIENT_ID"))
+    }
+
+    pub fn builtin_client_secret() -> Option<&'static str> {
+        non_empty_opt(option_env!("OFFLOAD_DROPBOX_CLIENT_SECRET"))
+    }
+
+    pub fn has_builtin_credentials() -> bool {
+        Self::builtin_client_id().is_some()
+    }
+
+    pub fn effective_client_id(&self) -> Option<&str> {
+        non_empty_opt(self.client_id.as_deref()).or_else(|| Self::builtin_client_id())
+    }
+
+    pub fn effective_client_secret(&self) -> Option<&str> {
+        if non_empty_opt(self.client_id.as_deref()).is_some() {
+            non_empty_opt(self.client_secret.as_deref())
+        } else {
+            non_empty_opt(self.client_secret.as_deref()).or_else(|| Self::builtin_client_secret())
+        }
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        self.effective_client_id().is_some()
+    }
+
+    pub fn effective_root_folder(&self) -> &str {
+        self.root_folder.trim().trim_matches('/')
+    }
+}
+
+/// 除 Google Drive 外的其余云端存储配置（Google Drive 保留在顶层 `Config.gdrive` 以完全兼容旧配置）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CloudProvidersConfig {
+    pub webdav: WebDavConfig,
+    pub s3: S3Config,
+    pub onedrive: OneDriveConfig,
+    pub baidu_pan: BaiduPanConfig,
+    pub aliyun_drive: AliyunDriveConfig,
+    pub dropbox: DropboxConfig,
 }
 
 /// 持久化到 settings.json 的用户配置
@@ -170,8 +614,14 @@ pub struct Config {
     pub onboarded: bool,
     /// 界面与通知语言（默认跟随系统）
     pub language: Language,
+    /// 启动后及后台定时静默检查应用更新
+    pub auto_check_updates: bool,
+    /// 用户在托盘弹窗中选择忽略的新版本号（手动检查时仍可安装）
+    pub skipped_update_version: Option<String>,
     /// Google Drive 自动备份配置
     pub gdrive: GoogleDriveConfig,
+    /// 其他云端存储配置（WebDAV / S3 / OneDrive / 百度网盘 / 阿里云盘 / Dropbox）
+    pub cloud: CloudProvidersConfig,
 }
 
 impl Default for Config {
@@ -192,7 +642,10 @@ impl Default for Config {
             notify_finish: true,
             onboarded: false,
             language: Language::Auto,
+            auto_check_updates: true,
+            skipped_update_version: None,
             gdrive: GoogleDriveConfig::default(),
+            cloud: CloudProvidersConfig::default(),
         }
     }
 }
@@ -290,6 +743,64 @@ impl Config {
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             })
     }
+
+    pub fn provider_enabled(&self, id: CloudProviderId) -> bool {
+        match id {
+            CloudProviderId::GoogleDrive => self.gdrive.enabled,
+            CloudProviderId::Webdav => self.cloud.webdav.enabled,
+            CloudProviderId::S3 => self.cloud.s3.enabled,
+            CloudProviderId::OneDrive => self.cloud.onedrive.enabled,
+            CloudProviderId::BaiduPan => self.cloud.baidu_pan.enabled,
+            CloudProviderId::AliyunDrive => self.cloud.aliyun_drive.enabled,
+            CloudProviderId::Dropbox => self.cloud.dropbox.enabled,
+        }
+    }
+
+    pub fn provider_filter(&self, id: CloudProviderId) -> CloudUploadFilter {
+        match id {
+            CloudProviderId::GoogleDrive => self.gdrive.filter,
+            CloudProviderId::Webdav => self.cloud.webdav.filter,
+            CloudProviderId::S3 => self.cloud.s3.filter,
+            CloudProviderId::OneDrive => self.cloud.onedrive.filter,
+            CloudProviderId::BaiduPan => self.cloud.baidu_pan.filter,
+            CloudProviderId::AliyunDrive => self.cloud.aliyun_drive.filter,
+            CloudProviderId::Dropbox => self.cloud.dropbox.filter,
+        }
+    }
+
+    pub fn provider_account_meta(&self, id: CloudProviderId) -> (Option<String>, Option<String>) {
+        match id {
+            CloudProviderId::GoogleDrive => (self.gdrive.account_email.clone(), self.gdrive.account_name.clone()),
+            CloudProviderId::Webdav => (
+                non_empty_opt(Some(&self.cloud.webdav.username)).map(str::to_string),
+                non_empty_opt(Some(&self.cloud.webdav.endpoint_url)).map(str::to_string),
+            ),
+            CloudProviderId::S3 => (
+                non_empty_opt(Some(&self.cloud.s3.bucket)).map(str::to_string),
+                non_empty_opt(Some(&self.cloud.s3.endpoint)).map(str::to_string),
+            ),
+            CloudProviderId::OneDrive => (
+                self.cloud.onedrive.account_email.clone(),
+                self.cloud.onedrive.account_name.clone(),
+            ),
+            CloudProviderId::BaiduPan => (None, self.cloud.baidu_pan.account_name.clone()),
+            CloudProviderId::AliyunDrive => (None, self.cloud.aliyun_drive.account_name.clone()),
+            CloudProviderId::Dropbox => (
+                self.cloud.dropbox.account_email.clone(),
+                self.cloud.dropbox.account_name.clone(),
+            ),
+        }
+    }
+
+    /// 返回所有已开启自动上传的云盘及其文件过滤规则
+    pub fn enabled_cloud_providers(&self) -> Vec<(CloudProviderId, CloudUploadFilter)> {
+        CloudProviderId::ALL
+            .iter()
+            .copied()
+            .filter(|id| self.provider_enabled(*id))
+            .map(|id| (id, self.provider_filter(id)))
+            .collect()
+    }
 }
 
 /// 当旧配置没有 `target_rel_path` 时，从原路径推断卷内相对路径（支持 `/Volumes/<vol>/...` 与 `X:\...`）
@@ -321,12 +832,16 @@ mod tests {
         assert!(c.auto_eject);
         assert!(c.verify);
         assert!(!c.paranoid_verify);
+        assert!(c.auto_check_updates);
+        assert_eq!(c.skipped_update_version, None);
     }
 
     #[test]
     fn partial_json_fills_defaults() {
         let c: Config = serde_json::from_str(r#"{"target_path":"/Volumes/Photos SSD/Cards"}"#).unwrap();
         assert!(c.auto_eject);
+        assert!(c.auto_check_updates);
+        assert_eq!(c.skipped_update_version, None);
         assert_eq!(c.target_name().as_deref(), Some("Photos SSD"));
         assert_eq!(c.folder_template(), FolderTemplate::default());
     }
@@ -359,18 +874,25 @@ mod tests {
         let old: Config = serde_json::from_str(r#"{"auto_eject":false}"#).unwrap();
         assert!(!old.gdrive.enabled);
         assert_eq!(old.gdrive.effective_root_folder_name(), "Offload");
+        assert_eq!(old.gdrive.root_folder_segments(), vec!["Offload"]);
+        assert_eq!(old.gdrive.effective_upload_concurrency(), 3);
         assert_eq!(old.gdrive.filter, CloudUploadFilter::PhotosOnly);
 
         let mut g = GoogleDriveConfig {
             root_folder_name: "   ".into(),
+            upload_concurrency: 99,
             client_id: Some(" my-id.apps.googleusercontent.com ".into()),
             client_secret: Some(" my-secret ".into()),
             ..Default::default()
         };
         assert_eq!(g.effective_root_folder_name(), "Offload");
+        assert_eq!(g.root_folder_segments(), vec!["Offload"]);
+        assert_eq!(g.effective_upload_concurrency(), 4);
+        g.upload_concurrency = 0;
+        assert_eq!(g.effective_upload_concurrency(), 1);
         assert_eq!(g.effective_client_id(), Some("my-id.apps.googleusercontent.com"));
         assert_eq!(g.effective_client_secret(), Some("my-secret"));
-        g.root_folder_name = "Camera Backups".into();
-        assert_eq!(g.effective_root_folder_name(), "Camera Backups");
+        g.root_folder_name = "/Photos / Camera\\Offload/".into();
+        assert_eq!(g.root_folder_segments(), vec!["Photos", "Camera", "Offload"]);
     }
 }

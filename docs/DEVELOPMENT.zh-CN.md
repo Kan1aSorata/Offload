@@ -99,6 +99,7 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 
 - **macOS**：编译通用版、签名并公证，产出 `Offload.dmg`
 - **Windows**：编译 x64 NSIS 安装包，通过 **SignPath Foundation** 签名（配置后生效），产出 `Offload-Setup.exe`
+- **应用内自动更新**：为公证后的 `Offload.app.tar.gz` 与签名后的 `Offload-Setup.exe` 生成 Tauri 更新签名并发布 `latest.json`
 
 平时每次推送和 PR 由 `.github/workflows/ci.yml` 在 `macos-latest` 与 `windows-latest` 上跑测试与类型检查。
 
@@ -129,6 +130,15 @@ asc notarization staple --file target/universal-apple-darwin/release/bundle/maco
 2. 获批后安装 [SignPath GitHub App](https://github.com/apps/signpath) 并在 SignPath 后台关联 `GitHub.com` 为 Trusted Build System。
 3. 在 SignPath 的 Artifact Configuration 中配置对上传 ZIP 包内 `Offload-Setup.exe` 的 Authenticode 签名（并限制 `ProductName = Offload`）。
 4. `release.yml` 检测到 `SIGNPATH_API_TOKEN` 与 `SIGNPATH_ORGANIZATION_ID` 均已配置时，会自动提交签名并等待最多 30 分钟的人工 Approve，完成后通过 `signtool verify /pa /v` 校验；两者均未配置时自动降级构建未签名包；只配了一半则会直接报错中止。
+
+**一次性配置（应用内自动更新）**：在 GitHub 仓库 Settings › Secrets and variables › Actions 添加以下 Repository secrets（对应的公钥已写入 `src-tauri/tauri.conf.json`）：
+
+| 名称 | 内容 |
+| --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | Tauri 更新签名私钥文件的内容（通过 `pnpm tauri signer generate` 生成） |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码（若生成时未设密码可留空） |
+
+配置 `TAURI_SIGNING_PRIVATE_KEY` 后，`release.yml` 会在 macOS 公证完成与 Windows SignPath 签名完成后，分别使用 `--app-version` 对更新产物签名并生成上传 `latest.json`，客户端即可在软件内收到提示并一键更新。
 
 **发布新版本**：
 

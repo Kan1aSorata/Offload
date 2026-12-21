@@ -59,16 +59,106 @@ export type PopoverDensity = "compact" | "standard" | "detailed";
 export type Locale = "zh" | "ja" | "en";
 export type Language = "auto" | Locale;
 export type CloudUploadFilter = "photos_only" | "photos_and_raw" | "all_media";
+export type CloudProviderId =
+  | "google_drive"
+  | "webdav"
+  | "s3"
+  | "onedrive"
+  | "baidu_pan"
+  | "aliyun_drive"
+  | "dropbox";
+export type AuthKind = "oauth2" | "credentials";
+export type WebDavPreset = "custom" | "open_list" | "synology" | "fn_os" | "z_space" | "ugreen" | "jianguoyun" | "nextcloud";
+export type S3Preset = "cloudflare_r2" | "backblaze_b2" | "aliyun_oss" | "tencent_cos" | "qiniu" | "aws_s3" | "minio" | "custom";
+export type AliyunDriveSpace = "backup" | "resource";
 
 export interface GoogleDriveConfig {
   enabled: boolean;
   root_folder_name: string;
   root_folder_id: string | null;
   filter: CloudUploadFilter;
+  upload_concurrency: number;
   client_id: string | null;
   client_secret: string | null;
   account_email: string | null;
   account_name: string | null;
+}
+
+export interface WebDavConfig {
+  enabled: boolean;
+  preset: WebDavPreset;
+  endpoint_url: string;
+  username: string;
+  password: string | null;
+  bearer_token: string | null;
+  root_path: string;
+  filter: CloudUploadFilter;
+}
+
+export interface S3Config {
+  enabled: boolean;
+  preset: S3Preset;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  access_key_id: string;
+  secret_access_key: string | null;
+  path_style: boolean;
+  filter: CloudUploadFilter;
+}
+
+export interface OneDriveConfig {
+  enabled: boolean;
+  use_app_folder: boolean;
+  root_folder: string;
+  filter: CloudUploadFilter;
+  client_id: string | null;
+  tenant: string;
+  account_email: string | null;
+  account_name: string | null;
+}
+
+export interface BaiduPanConfig {
+  enabled: boolean;
+  app_name: string;
+  root_folder: string;
+  filter: CloudUploadFilter;
+  client_id: string | null;
+  client_secret: string | null;
+  account_name: string | null;
+  vip_type: number | null;
+}
+
+export interface AliyunDriveConfig {
+  enabled: boolean;
+  drive_space: AliyunDriveSpace;
+  root_folder: string;
+  drive_id: string | null;
+  root_folder_id: string | null;
+  filter: CloudUploadFilter;
+  client_id: string | null;
+  client_secret: string | null;
+  account_name: string | null;
+}
+
+export interface DropboxConfig {
+  enabled: boolean;
+  root_folder: string;
+  filter: CloudUploadFilter;
+  client_id: string | null;
+  client_secret: string | null;
+  account_email: string | null;
+  account_name: string | null;
+}
+
+export interface CloudProvidersConfig {
+  webdav: WebDavConfig;
+  s3: S3Config;
+  onedrive: OneDriveConfig;
+  baidu_pan: BaiduPanConfig;
+  aliyun_drive: AliyunDriveConfig;
+  dropbox: DropboxConfig;
 }
 
 export interface Config {
@@ -88,12 +178,16 @@ export interface Config {
   notify_finish: boolean;
   onboarded: boolean;
   language: Language;
+  auto_check_updates: boolean;
+  skipped_update_version: string | null;
   gdrive: GoogleDriveConfig;
+  cloud: CloudProvidersConfig;
 }
 
 export type CloudState = "disabled" | "idle" | "uploading" | "paused" | "waiting_local" | "auth_required" | "error";
 
 export interface CloudSnapshot {
+  provider?: CloudProviderId;
   state: CloudState;
   enabled: boolean;
   connected: boolean;
@@ -101,6 +195,7 @@ export interface CloudSnapshot {
   account_email: string | null;
   account_name: string | null;
   current_file: string | null;
+  active_uploads?: number;
   file_bytes_done: number;
   file_bytes_total: number;
   pending_count: number;
@@ -111,7 +206,19 @@ export interface CloudSnapshot {
   last_error: string | null;
 }
 
+export interface MultiCloudSnapshot {
+  providers: CloudSnapshot[];
+  any_enabled: boolean;
+  active_count: number;
+  total_pending: number;
+  total_done: number;
+  total_failed: number;
+  total_speed_bps: number;
+}
+
 export interface CloudAccountStatus {
+  provider: CloudProviderId;
+  auth_kind: AuthKind;
   connected: boolean;
   has_builtin_credentials: boolean;
   has_credentials: boolean;
@@ -183,6 +290,27 @@ export interface AppInfo {
   files_recorded: number;
 }
 
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "error";
+
+export interface UpdateSnapshot {
+  phase: UpdatePhase;
+  current_version: string;
+  available_version: string | null;
+  notes: string | null;
+  pub_date: number | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  error: string | null;
+  last_checked_at: number | null;
+}
+
 /** 当前是否运行在 Windows（开发浏览器预览支持 ?platform=windows 覆盖） */
 export const isWindows: boolean = (() => {
   if (typeof window === "undefined") return false;
@@ -216,15 +344,25 @@ export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   quit: () => invoke<void>("quit"),
   getCloudState: () => invoke<CloudSnapshot>("get_cloud_state"),
+  getMultiCloudState: () => invoke<MultiCloudSnapshot>("get_multi_cloud_state"),
+  cloudStatuses: (fetchRemote = false) => invoke<CloudAccountStatus[]>("cloud_statuses", { fetchRemote }),
+  cloudProviderStatus: (provider: CloudProviderId) => invoke<CloudAccountStatus>("cloud_provider_status", { provider }),
+  cloudConnect: (provider: CloudProviderId) => invoke<CloudConnectResult>("cloud_connect", { provider }),
+  cloudDisconnect: (provider: CloudProviderId) => invoke<Config>("cloud_disconnect", { provider }),
   gdriveStatus: () => invoke<CloudAccountStatus>("gdrive_status"),
   gdriveConnect: () => invoke<CloudConnectResult>("gdrive_connect"),
   gdriveDisconnect: () => invoke<Config>("gdrive_disconnect"),
   gdriveImportCredentials: () => invoke<Config | null>("gdrive_import_credentials"),
-  cloudPause: () => invoke<void>("cloud_pause"),
-  cloudResume: () => invoke<void>("cloud_resume"),
-  cloudRetry: () => invoke<void>("cloud_retry"),
-  cloudScanLocal: () => invoke<void>("cloud_scan_local"),
-  recentCloudUploads: (limit = 20) => invoke<CloudUploadRow[]>("recent_cloud_uploads", { limit }),
+  cloudPause: (provider?: CloudProviderId) => invoke<void>("cloud_pause", { provider: provider ?? null }),
+  cloudResume: (provider?: CloudProviderId) => invoke<void>("cloud_resume", { provider: provider ?? null }),
+  cloudRetry: (provider?: CloudProviderId) => invoke<void>("cloud_retry", { provider: provider ?? null }),
+  cloudScanLocal: (provider?: CloudProviderId) => invoke<void>("cloud_scan_local", { provider: provider ?? null }),
+  recentCloudUploads: (limit = 20, provider?: CloudProviderId) =>
+    invoke<CloudUploadRow[]>("recent_cloud_uploads", { limit, provider: provider ?? null }),
+  getUpdateState: () => invoke<UpdateSnapshot>("get_update_state"),
+  checkForUpdates: () => invoke<UpdateSnapshot>("check_for_updates"),
+  installUpdate: () => invoke<void>("install_update"),
+  skipUpdateVersion: (version: string) => invoke<Config>("skip_update_version", { version }),
 };
 
 export function on<T>(event: string, cb: (payload: T) => void): Promise<UnlistenFn> {

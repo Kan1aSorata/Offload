@@ -148,6 +148,14 @@ export interface Messages {
     cloudError: (failed: number) => string;
     cloudSynced: (done: number) => string;
     cloudOpenSettings: string;
+    updateAvailableTitle: (version: string) => string;
+    updateAvailableSub: string;
+    updateDownloading: (pct: number | null) => string;
+    updateInstalling: string;
+    updateInstallNow: string;
+    updateDetails: string;
+    updateSkipAria: string;
+    updateBackupBusy: string;
   };
   settings: {
     navAria: string;
@@ -176,11 +184,14 @@ export interface Messages {
       filterLabel: string;
       filterSub: string;
       filters: Record<CloudUploadFilter, string>;
+      concurrencyLabel: string;
+      concurrencySub: string;
+      concurrencyOption: (n: number) => string;
       rootFolderLabel: string;
       rootFolderSub: string;
       queueSection: string;
       queueStats: (pending: number, done: number, failed: number) => string;
-      uploadingNow: (file: string, pct: number) => string;
+      uploadingNow: (file: string, active: number, pct: number) => string;
       waitingLocalHint: string;
       authRequiredHint: string;
       idleHint: string;
@@ -222,6 +233,9 @@ export interface Messages {
       launchAtLoginSub: string;
       onboardingLabel: string;
       showOnboarding: string;
+      updatesSection: string;
+      autoCheckUpdates: string;
+      autoCheckUpdatesSub: string;
       tipsSection: string;
       photosTipTitle: string;
       photosTipBody: string;
@@ -250,6 +264,20 @@ export interface Messages {
       };
       manifestSection: string;
       filesRecorded: (n: number) => string;
+      updateSection: string;
+      updateCurrentVersion: (version: string) => string;
+      updateChecking: string;
+      updateUpToDate: string;
+      updateAvailable: (version: string) => string;
+      updateDownloading: (downloaded: string, total: string | null, pct: number | null) => string;
+      updateInstalling: string;
+      updateLastChecked: (when: string) => string;
+      updateCheckBtn: string;
+      updateCheckingBtn: string;
+      updateInstallBtn: string;
+      updateRetryBtn: string;
+      updateBackupBusy: string;
+      updateNotesTitle: string;
     };
     layouts: Record<FolderLayout, string>;
     densities: Record<PopoverDensity, string>;
@@ -438,6 +466,14 @@ const zh: Messages = {
     cloudError: (failed) => `${failed} 个文件上传失败`,
     cloudSynced: (done) => `已同步 ${done} 个文件`,
     cloudOpenSettings: "云备份设置",
+    updateAvailableTitle: (version) => `发现新版本 v${version}`,
+    updateAvailableSub: "可应用内直接下载并更新",
+    updateDownloading: (pct) => (pct != null ? `正在下载更新 · ${pct}%` : "正在下载更新…"),
+    updateInstalling: "正在安装并重启…",
+    updateInstallNow: "立即更新",
+    updateDetails: "查看详情",
+    updateSkipAria: "忽略此版本",
+    updateBackupBusy: "备份进行中，完成后可更新",
   },
   settings: {
     navAria: "设置分区",
@@ -470,11 +506,15 @@ const zh: Messages = {
         photos_and_raw: "所有照片（含 RAW 原片）",
         all_media: "全部已备份文件（含视频）",
       },
-      rootFolderLabel: "云端根目录名称",
-      rootFolderSub: "将在「我的云端硬盘」中自动创建此目录，并沿用本地的日期归档结构",
+      concurrencyLabel: "并发上传线程数",
+      concurrencySub: "同时上传多个文件以提升照片吞吐量（默认 3，过高易触发 Google 限流）",
+      concurrencyOption: (n) => (n === 1 ? "1（单线程）" : n === 3 ? "3（推荐）" : `${n}`),
+      rootFolderLabel: "云端根目录路径",
+      rootFolderSub: "在「我的云端硬盘」中自动创建，支持 / 多层路径（如 Photos/Offload），并沿用本地日期归档结构",
       queueSection: "同步队列",
       queueStats: (pending, done, failed) => `待上传 ${pending} · 已完成 ${done} · 失败 ${failed}`,
-      uploadingNow: (file, pct) => `正在上传 ${file}（${pct}%）`,
+      uploadingNow: (file, active, pct) =>
+        active > 1 ? `正在并发上传 ${file} 等 ${active} 个文件（${pct}%）` : `正在上传 ${file}（${pct}%）`,
       waitingLocalHint: "部分待上传文件位于当前未连接的外置盘上，接入目标盘后将自动继续。",
       authRequiredHint: "授权已失效或未登录，请重新连接 Google Drive。",
       idleHint: "所有队列文件已同步完成。",
@@ -516,6 +556,9 @@ const zh: Messages = {
       launchAtLoginSub: isWindows ? "常驻系统托盘，插卡即备份" : "常驻菜单栏，插卡即备份",
       onboardingLabel: "首次引导",
       showOnboarding: "重新查看…",
+      updatesSection: "更新",
+      autoCheckUpdates: "自动检查更新",
+      autoCheckUpdatesSub: "启动后及后台定时静默检查新版本，发现更新时在应用内提示",
       tipsSection: "建议",
       photosTipTitle: isWindows ? "避免 Windows 自动播放弹窗" : "避免「照片」App 抢占存储卡",
       photosTipBody: isWindows
@@ -549,6 +592,21 @@ const zh: Messages = {
       },
       manifestSection: "增量记录",
       filesRecorded: (n) => `已记录 ${n} 个文件`,
+      updateSection: "软件更新",
+      updateCurrentVersion: (version) => `当前版本 v${version}`,
+      updateChecking: "正在检查更新…",
+      updateUpToDate: "当前已是最新版本",
+      updateAvailable: (version) => `发现新版本 v${version}`,
+      updateDownloading: (downloaded, total, pct) =>
+        total && pct != null ? `正在下载更新（${downloaded} / ${total} · ${pct}%）` : `正在下载更新（${downloaded}）`,
+      updateInstalling: "正在安装更新并重启 Offload…",
+      updateLastChecked: (when) => `上次检查：${when}`,
+      updateCheckBtn: "检查更新",
+      updateCheckingBtn: "检查中…",
+      updateInstallBtn: "下载并更新",
+      updateRetryBtn: "重试",
+      updateBackupBusy: "当前正在备份相机卡，请等待完成后再更新",
+      updateNotesTitle: "更新内容",
     },
     layouts: {
       date: "年 / 月 / 日",
@@ -760,6 +818,14 @@ const ja: Messages = {
     cloudError: (failed) => `${failed} 件のアップロードに失敗`,
     cloudSynced: (done) => `${done} 件を同期済み`,
     cloudOpenSettings: "クラウド設定",
+    updateAvailableTitle: (version) => `新しいバージョン v${version}`,
+    updateAvailableSub: "アプリ内でそのまま更新できます",
+    updateDownloading: (pct) => (pct != null ? `アップデートをダウンロード中 · ${pct}%` : "アップデートをダウンロード中…"),
+    updateInstalling: "インストールして再起動中…",
+    updateInstallNow: "今すぐ更新",
+    updateDetails: "詳細",
+    updateSkipAria: "このバージョンをスキップ",
+    updateBackupBusy: "バックアップ完了後に更新できます",
   },
   settings: {
     navAria: "設定メニュー",
@@ -792,11 +858,15 @@ const ja: Messages = {
         photos_and_raw: "すべての写真（RAW を含む）",
         all_media: "すべてのバックアップファイル（動画を含む）",
       },
-      rootFolderLabel: "クラウド上のルートフォルダ名",
-      rootFolderSub: "マイドライブ直下に自動作成し、ローカルと同じ日付フォルダ構成を保ちます",
+      concurrencyLabel: "同時アップロード数",
+      concurrencySub: "複数ファイルを並行送信して高速化します（既定 3、高すぎるとレート制限の対象になります）",
+      concurrencyOption: (n) => (n === 1 ? "1（順次）" : n === 3 ? "3（推奨）" : `${n}`),
+      rootFolderLabel: "クラウド上のルートパス",
+      rootFolderSub: "マイドライブ内に自動作成（Photos/Offload のような複数階層に対応）し、ローカルと同じ日付構成を保ちます",
       queueSection: "同期キュー",
       queueStats: (pending, done, failed) => `待機中 ${pending} · 完了 ${done} · 失敗 ${failed}`,
-      uploadingNow: (file, pct) => `${file} をアップロード中（${pct}%）`,
+      uploadingNow: (file, active, pct) =>
+        active > 1 ? `${file} など ${active} 件を並行アップロード中（${pct}%）` : `${file} をアップロード中（${pct}%）`,
       waitingLocalHint: "一部の待機ファイルがある外付けドライブが未接続です。接続すると自動で再開します。",
       authRequiredHint: "認証が切れているか未接続です。Google ドライブに再接続してください。",
       idleHint: "キュー内のファイルはすべて同期済みです。",
@@ -840,6 +910,9 @@ const ja: Messages = {
         : "メニューバーに常駐し、カードを挿すだけでバックアップします",
       onboardingLabel: "初期設定ガイド",
       showOnboarding: "もう一度見る…",
+      updatesSection: "アップデート",
+      autoCheckUpdates: "アップデートを自動的に確認",
+      autoCheckUpdatesSub: "起動時とバックグラウンドで新しいバージョンを確認し、アプリ内で通知します",
       tipsSection: "ヒント",
       photosTipTitle: isWindows ? "Windows の自動再生ポップアップを防ぐ" : "「写真」アプリの自動起動を防ぐ",
       photosTipBody: isWindows
@@ -873,6 +946,23 @@ const ja: Messages = {
       },
       manifestSection: "差分データベース",
       filesRecorded: (n) => `${n} 件のファイルを記録済み`,
+      updateSection: "ソフトウェアアップデート",
+      updateCurrentVersion: (version) => `現在のバージョン v${version}`,
+      updateChecking: "アップデートを確認中…",
+      updateUpToDate: "お使いのバージョンは最新です",
+      updateAvailable: (version) => `新しいバージョン v${version} が利用可能です`,
+      updateDownloading: (downloaded, total, pct) =>
+        total && pct != null
+          ? `ダウンロード中（${downloaded} / ${total} · ${pct}%）`
+          : `ダウンロード中（${downloaded}）`,
+      updateInstalling: "インストールして Offload を再起動中…",
+      updateLastChecked: (when) => `最終確認：${when}`,
+      updateCheckBtn: "アップデートを確認",
+      updateCheckingBtn: "確認中…",
+      updateInstallBtn: "ダウンロードして更新",
+      updateRetryBtn: "再試行",
+      updateBackupBusy: "バックアップ実行中です。完了してから更新してください",
+      updateNotesTitle: "変更内容",
     },
     layouts: {
       date: "年 / 月 / 日",
@@ -1083,6 +1173,14 @@ const en: Messages = {
     cloudError: (failed) => `${failed} upload${failed === 1 ? "" : "s"} failed`,
     cloudSynced: (done) => `${done} file${done === 1 ? "" : "s"} synced`,
     cloudOpenSettings: "Cloud settings",
+    updateAvailableTitle: (version) => `Update v${version} available`,
+    updateAvailableSub: "Download and install right inside Offload",
+    updateDownloading: (pct) => (pct != null ? `Downloading update · ${pct}%` : "Downloading update…"),
+    updateInstalling: "Installing and restarting…",
+    updateInstallNow: "Update",
+    updateDetails: "Details",
+    updateSkipAria: "Skip this version",
+    updateBackupBusy: "Wait for backup to finish before updating",
   },
   settings: {
     navAria: "Settings sections",
@@ -1115,11 +1213,15 @@ const en: Messages = {
         photos_and_raw: "All photos (including RAW)",
         all_media: "All backed-up files (including videos)",
       },
-      rootFolderLabel: "Drive root folder name",
-      rootFolderSub: "Created automatically in My Drive, mirroring your local folder layout",
+      concurrencyLabel: "Concurrent uploads",
+      concurrencySub: "Upload multiple files in parallel for faster throughput (default 3; higher values may hit Drive rate limits)",
+      concurrencyOption: (n) => (n === 1 ? "1 (Sequential)" : n === 3 ? "3 (Recommended)" : `${n}`),
+      rootFolderLabel: "Drive root folder path",
+      rootFolderSub: "Created automatically in My Drive (supports nested paths like Photos/Offload), mirroring your local folder layout",
       queueSection: "Sync Queue",
       queueStats: (pending, done, failed) => `${pending} pending · ${done} done · ${failed} failed`,
-      uploadingNow: (file, pct) => `Uploading ${file} (${pct}%)`,
+      uploadingNow: (file, active, pct) =>
+        active > 1 ? `Uploading ${file} + ${active - 1} more (${pct}%)` : `Uploading ${file} (${pct}%)`,
       waitingLocalHint: "Some queued files are on a disconnected drive. Upload will resume when reconnected.",
       authRequiredHint: "Authorization expired or missing. Please reconnect Google Drive.",
       idleHint: "All queued files are synced.",
@@ -1163,6 +1265,9 @@ const en: Messages = {
         : "Stay in the menu bar and back up cards automatically",
       onboardingLabel: "Welcome guide",
       showOnboarding: "View Again…",
+      updatesSection: "Updates",
+      autoCheckUpdates: "Check for updates automatically",
+      autoCheckUpdatesSub: "Silently check on launch and in the background, and notify in-app when a release is available",
       tipsSection: "Tip",
       photosTipTitle: isWindows
         ? "Stop Windows AutoPlay from popping up"
@@ -1198,6 +1303,21 @@ const en: Messages = {
       },
       manifestSection: "Incremental Index",
       filesRecorded: (n) => `${n} ${n === 1 ? "file" : "files"} recorded`,
+      updateSection: "Software Update",
+      updateCurrentVersion: (version) => `Current version v${version}`,
+      updateChecking: "Checking for updates…",
+      updateUpToDate: "You’re up to date",
+      updateAvailable: (version) => `Version v${version} is available`,
+      updateDownloading: (downloaded, total, pct) =>
+        total && pct != null ? `Downloading update (${downloaded} / ${total} · ${pct}%)` : `Downloading update (${downloaded})`,
+      updateInstalling: "Installing update and restarting Offload…",
+      updateLastChecked: (when) => `Last checked: ${when}`,
+      updateCheckBtn: "Check for Updates",
+      updateCheckingBtn: "Checking…",
+      updateInstallBtn: "Download & Update",
+      updateRetryBtn: "Retry",
+      updateBackupBusy: "A card backup is in progress — wait until it finishes before updating",
+      updateNotesTitle: "Release Notes",
     },
     layouts: {
       date: "Year / Month / Day",

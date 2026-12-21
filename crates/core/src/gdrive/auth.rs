@@ -2,34 +2,24 @@
 //!
 //! 严格仅申请 `https://www.googleapis.com/auth/drive.file` 单一权限。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
+pub use crate::cloud::auth::{DefaultTokenStore, OAuthCredentials, TokenData, TokenStore};
 use crate::i18n::Locale;
 use crate::progress::unix_now;
 
 use super::DRIVE_FILE_SCOPE;
-
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "app.offload.desktop.gdrive";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_ACCOUNT: &str = "oauth_token";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OAuthCredentials {
-    pub client_id: String,
-    pub client_secret: Option<String>,
-}
 
 #[derive(Debug, Clone)]
 pub struct OAuthEndpoints {
@@ -48,173 +38,9 @@ impl Default for OAuthEndpoints {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenData {
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    /// Unix 秒；提前 60 秒视为过期
-    pub expires_at: i64,
-    pub scope: Option<String>,
-}
-
-impl TokenData {
-    pub fn is_expired(&self) -> bool {
-        unix_now() + 60 >= self.expires_at
-    }
-}
-
-/// Token 持久化抽象，便于测试替换为内存实现
-pub trait TokenStore: Send + Sync {
-    fn load(&self) -> Result<Option<TokenData>>;
-    fn save(&self, token: &TokenData) -> Result<()>;
-    fn clear(&self) -> Result<()>;
-}
-
 /// 默认 Token 存储路径（用作非 macOS 主存储及 macOS Keychain 不可用时的 0600 回退）
 pub fn default_token_path() -> PathBuf {
-    crate::manifest::default_path()
-        .parent()
-        .map(|d| d.join("gdrive-token.json"))
-        .unwrap_or_else(|| PathBuf::from("gdrive-token.json"))
-}
-
-/// macOS 优先存入系统钥匙串（Keychain），失败或其他平台回退到 0600 本地文件
-#[derive(Debug, Clone)]
-pub struct DefaultTokenStore {
-    fallback_path: PathBuf,
-    use_keychain: bool,
-}
-
-impl DefaultTokenStore {
-    pub fn new(fallback_path: PathBuf) -> Self {
-        Self { fallback_path, use_keychain: cfg!(target_os = "macos") }
-    }
-
-    /// 仅使用本地文件（测试用）
-    pub fn file_only(path: PathBuf) -> Self {
-        Self { fallback_path: path, use_keychain: false }
-    }
-
-    fn load_file(&self) -> Result<Option<TokenData>> {
-        if !self.fallback_path.exists() {
-            return Ok(None);
-        }
-        let raw = std::fs::read_to_string(&self.fallback_path)?;
-        Ok(Some(serde_json::from_str(&raw)?))
-    }
-
-    fn save_file(&self, token: &TokenData) -> Result<()> {
-        if let Some(dir) = self.fallback_path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let json = serde_json::to_string_pretty(token)?;
-        std::fs::write(&self.fallback_path, &json)?;
-        set_private_permissions(&self.fallback_path);
-        Ok(())
-    }
-
-    fn clear_file(&self) -> Result<()> {
-        if self.fallback_path.exists() {
-            let _ = std::fs::remove_file(&self.fallback_path);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn set_private_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_private_permissions(_path: &Path) {}
-
-#[cfg(target_os = "macos")]
-mod keychain {
-    use std::process::Command;
-
-    use anyhow::{bail, Result};
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine;
-
-    use super::{TokenData, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
-
-    pub fn load() -> Result<Option<TokenData>> {
-        let out = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"])
-            .output()?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            // errSecItemNotFound (44)
-            if stderr.contains("could not be found") || out.status.code() == Some(44) {
-                return Ok(None);
-            }
-            bail!("keychain read failed: {}", stderr.trim());
-        }
-        let encoded = String::from_utf8(out.stdout)?.trim().to_string();
-        if encoded.is_empty() {
-            return Ok(None);
-        }
-        let bytes = STANDARD.decode(&encoded)?;
-        Ok(Some(serde_json::from_slice(&bytes)?))
-    }
-
-    pub fn save(token: &TokenData) -> Result<()> {
-        let json = serde_json::to_vec(token)?;
-        let encoded = STANDARD.encode(json);
-        let out = Command::new("/usr/bin/security")
-            .args(["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w", &encoded])
-            .output()?;
-        if !out.status.success() {
-            bail!("keychain write failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok(())
-    }
-
-    pub fn clear() -> Result<()> {
-        let _ = Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT])
-            .output();
-        Ok(())
-    }
-}
-
-impl TokenStore for DefaultTokenStore {
-    fn load(&self) -> Result<Option<TokenData>> {
-        #[cfg(target_os = "macos")]
-        if self.use_keychain {
-            match keychain::load() {
-                Ok(Some(t)) => return Ok(Some(t)),
-                Ok(None) => {}
-                Err(e) => tracing::debug!(error = %e, "keychain load unavailable, falling back to file"),
-            }
-        }
-        self.load_file()
-    }
-
-    fn save(&self, token: &TokenData) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        if self.use_keychain {
-            match keychain::save(token) {
-                Ok(()) => {
-                    // 钥匙串写入成功后移除可能存在的旧回退文件
-                    let _ = self.clear_file();
-                    return Ok(());
-                }
-                Err(e) => tracing::warn!(error = %e, "keychain save failed, falling back to 0600 file"),
-            }
-        }
-        self.save_file(token)
-    }
-
-    fn clear(&self) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        if self.use_keychain {
-            let _ = keychain::clear();
-        }
-        self.clear_file()
-    }
+    crate::cloud::auth::default_token_path_for(crate::cloud::CloudProviderId::GoogleDrive)
 }
 
 /// 解析 Google Cloud Console 导出的 OAuth Desktop `credentials.json`

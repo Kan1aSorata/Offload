@@ -1,7 +1,7 @@
 # Triggered when pushing a v* tag (e.g. v0.3.0):
-# - macOS: builds Universal binary (Apple Silicon + Intel), signs & notarizes Offload.dmg
+# - macOS: builds Universal binary (Apple Silicon + Intel), signs & notarizes Offload.dmg and Offload.app.tar.gz
 # - Windows: builds x64 NSIS installer, signs via SignPath Foundation (when configured), produces Offload-Setup.exe
-# - Publishes both installers to GitHub Releases.
+# - Signs updater artifacts (when TAURI_SIGNING_PRIVATE_KEY is configured) and publishes installers + latest.json to GitHub Releases.
 # Required repository Secrets/Variables are documented in docs/DEVELOPMENT.md.
 name: Release
 
@@ -106,10 +106,25 @@ jobs:
           codesign --timestamp -s "$APPLE_SIGNING_IDENTITY" Offload.dmg
           scripts/notarize.sh Offload.dmg
 
+      - name: Package & sign macOS updater archive
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          mkdir -p out-macos
+          cp Offload.dmg out-macos/Offload.dmg
+          # Tar the already-notarized & stapled .app bundle without AppleDouble ._* metadata
+          COPYFILE_DISABLE=1 tar -czf out-macos/Offload.app.tar.gz -C "$(dirname "$APP")" "$(basename "$APP")"
+          if [[ -n "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            pnpm tauri signer sign --app-version "${GITHUB_REF_NAME#v}" out-macos/Offload.app.tar.gz
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; skipping macOS updater signature"
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
-          path: Offload.dmg
+          path: out-macos
           if-no-files-found: error
 
       - name: Cleanup
@@ -225,10 +240,26 @@ jobs:
             throw "Offload-Setup.exe signature verification failed"
           }
 
+      - name: Sign Windows updater installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          New-Item -ItemType Directory -Path "out-windows" -Force | Out-Null
+          Copy-Item -LiteralPath "Offload-Setup.exe" -Destination "out-windows/Offload-Setup.exe" -Force
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+            pnpm tauri signer sign --app-version $ver "out-windows/Offload-Setup.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; skipping Windows updater signature"
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-setup
-          path: Offload-Setup.exe
+          path: out-windows
           if-no-files-found: error
 
   publish:
@@ -250,10 +281,52 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" artifacts/Offload.dmg artifacts/Offload-Setup.exe --clobber
+            gh release upload "$GITHUB_REF_NAME" \
+              artifacts/Offload.dmg \
+              artifacts/Offload.app.tar.gz \
+              artifacts/Offload-Setup.exe \
+              --clobber
           else
-            gh release create "$GITHUB_REF_NAME" artifacts/Offload.dmg artifacts/Offload-Setup.exe \
+            gh release create "$GITHUB_REF_NAME" \
+              artifacts/Offload.dmg \
+              artifacts/Offload.app.tar.gz \
+              artifacts/Offload-Setup.exe \
               --title "Offload ${GITHUB_REF_NAME#v}" \
               --generate-notes \
               --verify-tag
           fi
+
+      - name: Generate and upload latest.json for in-app auto-updater
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ ! -f artifacts/Offload.app.tar.gz.sig || ! -f artifacts/Offload-Setup.exe.sig ]]; then
+            echo "::warning::Updater signatures missing; skipping latest.json upload"
+            exit 0
+          fi
+          ver="${GITHUB_REF_NAME#v}"
+          pub_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          notes="$(gh release view "$GITHUB_REF_NAME" --json body -q .body || true)"
+          mac_sig="$(tr -d '\r\n' < artifacts/Offload.app.tar.gz.sig)"
+          win_sig="$(tr -d '\r\n' < artifacts/Offload-Setup.exe.sig)"
+          base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          jq -n \
+            --arg version "$ver" \
+            --arg notes "$notes" \
+            --arg pub_date "$pub_date" \
+            --arg mac_url "${base_url}/Offload.app.tar.gz" \
+            --arg mac_sig "$mac_sig" \
+            --arg win_url "${base_url}/Offload-Setup.exe" \
+            --arg win_sig "$win_sig" \
+            '{
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              platforms: {
+                "darwin-aarch64": { signature: $mac_sig, url: $mac_url },
+                "darwin-x86_64": { signature: $mac_sig, url: $mac_url },
+                "windows-x86_64": { signature: $win_sig, url: $win_url }
+              }
+            }' > artifacts/latest.json
+          gh release upload "$GITHUB_REF_NAME" artifacts/latest.json --clobber

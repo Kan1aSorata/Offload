@@ -14,8 +14,8 @@ use tokio::sync::Mutex;
 use super::auth::{refresh_access_token, OAuthCredentials, OAuthEndpoints, TokenData, TokenStore};
 use super::mime_type_for;
 
-/// 4 MiB：Google Drive Resumable Upload 要求每片大小必须是 256 KiB 的整数倍
-pub const UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+/// 8 MiB：Google Drive Resumable Upload 要求每片大小必须是 256 KiB 的整数倍
+pub const UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
 #[derive(Debug, Clone)]
@@ -84,6 +84,8 @@ pub struct DriveClient {
     token_cache: Mutex<Option<TokenData>>,
     /// (parent_id, folder_name) -> folder_id
     folder_cache: Mutex<HashMap<(String, String), String>>,
+    /// 串行化未命中缓存时的云端目录查询与创建，防止并发上传建出同名重复文件夹
+    folder_lock: Mutex<()>,
 }
 
 impl DriveClient {
@@ -100,6 +102,7 @@ impl DriveClient {
             token_store,
             token_cache: Mutex::new(None),
             folder_cache: Mutex::new(HashMap::new()),
+            folder_lock: Mutex::new(()),
         }
     }
 
@@ -207,14 +210,15 @@ impl DriveClient {
         })
     }
 
-    /// 确保根目录与所有子目录存在，返回 `(root_folder_id, leaf_folder_id)`。
+    /// 确保根目录（支持单层名称或 `Photos/Offload` 多层路径）与所有子目录存在，返回 `(root_folder_id, leaf_folder_id)`。
     pub async fn ensure_folder_path(
         &self,
         root_name: &str,
         root_id_hint: Option<&str>,
         sub_dirs: &[String],
     ) -> Result<(String, String), DriveError> {
-        let root_id = self.ensure_root_folder(root_name, root_id_hint).await?;
+        let segs = parse_root_segments(root_name);
+        let root_id = self.ensure_root_folder(&segs, root_id_hint).await?;
         let mut parent = root_id.clone();
         for dir in sub_dirs {
             if dir.is_empty() {
@@ -225,18 +229,39 @@ impl DriveClient {
         Ok((root_id, parent))
     }
 
-    async fn ensure_root_folder(&self, root_name: &str, hint: Option<&str>) -> Result<String, DriveError> {
+    async fn ensure_root_folder(&self, root_segments: &[String], hint: Option<&str>) -> Result<String, DriveError> {
+        let fallback = [crate::config::GoogleDriveConfig::DEFAULT_ROOT_FOLDER.to_string()];
+        let segs: &[String] = if root_segments.is_empty() { &fallback } else { root_segments };
+        let path_key = ("__root_path__".to_string(), segs.join("/"));
+
+        // 快路径：已缓存直接返回
+        if let Some(id) = self.folder_cache.lock().await.get(&path_key).cloned() {
+            return Ok(id);
+        }
+
+        // 慢路径：加锁串行化校验/逐层创建，避免并发上传建出重复根目录
+        let _guard = self.folder_lock.lock().await;
+        if let Some(id) = self.folder_cache.lock().await.get(&path_key).cloned() {
+            return Ok(id);
+        }
+
+        let leaf_name = segs.last().map(String::as_str).unwrap_or(crate::config::GoogleDriveConfig::DEFAULT_ROOT_FOLDER);
         if let Some(id) = hint.filter(|s| !s.is_empty()) {
-            let cache_key = ("root".to_string(), root_name.to_string());
-            if self.folder_cache.lock().await.get(&cache_key).map(String::as_str) == Some(id) {
-                return Ok(id.to_string());
-            }
-            if self.verify_folder_exists(id, root_name).await? {
-                self.folder_cache.lock().await.insert(cache_key, id.to_string());
+            if self.verify_folder_exists(id, leaf_name).await? {
+                self.folder_cache.lock().await.insert(path_key, id.to_string());
                 return Ok(id.to_string());
             }
         }
-        self.ensure_child_folder("root", root_name).await
+
+        let mut parent = "root".to_string();
+        for seg in segs {
+            if seg.is_empty() {
+                continue;
+            }
+            parent = self.ensure_child_folder_locked(&parent, seg).await?;
+        }
+        self.folder_cache.lock().await.insert(path_key, parent.clone());
+        Ok(parent)
     }
 
     async fn verify_folder_exists(&self, id: &str, expected_name: &str) -> Result<bool, DriveError> {
@@ -287,6 +312,16 @@ impl DriveClient {
     }
 
     async fn ensure_child_folder(&self, parent_id: &str, name: &str) -> Result<String, DriveError> {
+        let key = (parent_id.to_string(), name.to_string());
+        if let Some(id) = self.folder_cache.lock().await.get(&key).cloned() {
+            return Ok(id);
+        }
+        let _guard = self.folder_lock.lock().await;
+        self.ensure_child_folder_locked(parent_id, name).await
+    }
+
+    /// 调用方必须已持有 `self.folder_lock`
+    async fn ensure_child_folder_locked(&self, parent_id: &str, name: &str) -> Result<String, DriveError> {
         let key = (parent_id.to_string(), name.to_string());
         if let Some(id) = self.folder_cache.lock().await.get(&key).cloned() {
             return Ok(id);
@@ -536,7 +571,7 @@ impl DriveClient {
                             deduplicated: false,
                         });
                     }
-                    // 429 / 5xx 指数退避，同时查询已上传偏移
+                    // 429 / 5xx / 403 限流：指数退避并查询已上传偏移
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && retries < 4 {
                         retries += 1;
                         tokio::time::sleep(Duration::from_secs(1u64 << retries)).await;
@@ -546,7 +581,17 @@ impl DriveClient {
                         }
                         continue;
                     }
-                    return Err(map_error_response(resp).await);
+                    let err = map_error_response(resp).await;
+                    if matches!(err, DriveError::Transient(_)) && retries < 4 {
+                        retries += 1;
+                        tokio::time::sleep(Duration::from_secs(1u64 << retries)).await;
+                        if let Ok(Some(acked)) = self.query_resumable_offset(&upload_uri, total_size).await {
+                            offset = acked;
+                            on_progress(offset.min(total_size));
+                        }
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(e) if retries < 4 => {
                     retries += 1;
@@ -610,19 +655,55 @@ impl DriveClient {
         Ok(None)
     }
 
-    /// 携带 Bearer Token 发请求；若返回 401，强制刷新 Token 后重试一次
+    /// 携带 Bearer Token 发请求；遇到 401 自动刷新 Token，遇到 429/5xx/限流自动指数退避重试
     async fn send_with_auth<F>(&self, build: F) -> Result<reqwest::Response, DriveError>
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
-        let token = self.valid_access_token(false).await?;
-        let resp = build(&token).send().await.map_err(|e| DriveError::Transient(e.to_string()))?;
-        if resp.status() == StatusCode::UNAUTHORIZED {
-            let fresh = self.valid_access_token(true).await?;
-            let resp2 = build(&fresh).send().await.map_err(|e| DriveError::Transient(e.to_string()))?;
-            return check_response(resp2).await;
+        let mut refreshed = false;
+        let mut attempt = 0u32;
+        loop {
+            let token = self.valid_access_token(false).await?;
+            let resp = match build(&token).send().await {
+                Ok(r) => r,
+                Err(_e) if attempt < 3 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(500u64 << attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(DriveError::Transient(e.to_string())),
+            };
+            if resp.status() == StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
+                let _ = self.valid_access_token(true).await?;
+                continue;
+            }
+            if resp.status().is_success() {
+                return Ok(resp);
+            }
+            let err = map_error_response(resp).await;
+            if matches!(err, DriveError::Transient(_)) && attempt < 4 {
+                attempt += 1;
+                tracing::debug!(attempt, error = %err, "Google Drive API transient error, retrying");
+                tokio::time::sleep(Duration::from_millis(500u64 << attempt)).await;
+                continue;
+            }
+            return Err(err);
         }
-        check_response(resp).await
+    }
+}
+
+fn parse_root_segments(root_name: &str) -> Vec<String> {
+    let segs: Vec<String> = root_name
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .map(str::to_string)
+        .collect();
+    if segs.is_empty() {
+        vec![crate::config::GoogleDriveConfig::DEFAULT_ROOT_FOLDER.to_string()]
+    } else {
+        segs
     }
 }
 
@@ -684,7 +765,10 @@ async fn map_error_response(resp: reqwest::Response) -> DriveError {
         return DriveError::QuotaExceeded;
     }
     let msg = extract_api_error(&body).unwrap_or_else(|| format!("HTTP {status}: {}", body.trim()));
-    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (body.contains("userRateLimitExceeded") || body.contains("rateLimitExceeded")));
+    if rate_limited || status.is_server_error() {
         DriveError::Transient(msg)
     } else {
         DriveError::Other(msg)
@@ -863,11 +947,28 @@ mod tests {
         assert_eq!(about.quota_limit, Some(16106127360));
 
         let (root_id, leaf_id) = client
-            .ensure_folder_path("Offload", None, &["2026".into(), "10".into(), "20".into()])
+            .ensure_folder_path("Photos/Offload", None, &["2026".into(), "10".into(), "20".into()])
             .await
             .unwrap();
-        assert_eq!(root_id, "folder-1");
-        assert_eq!(leaf_id, "folder-4");
+        assert_eq!(root_id, "folder-2");
+        assert_eq!(leaf_id, "folder-5");
+
+        // 并发解析同一路径应全部命中缓存且不重复创建目录
+        let client = Arc::new(client);
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let c = client.clone();
+            set.spawn(async move {
+                c.ensure_folder_path("Photos/Offload", None, &["2026".into(), "10".into(), "20".into()])
+                    .await
+                    .unwrap()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            let (r, l) = res.unwrap();
+            assert_eq!(r, root_id);
+            assert_eq!(l, leaf_id);
+        }
 
         // 写入一个大于 4 MiB 的文件以验证多分片 308 -> 200 Resumable Upload
         let file_path = dir.path().join("IMG_0001.JPG");

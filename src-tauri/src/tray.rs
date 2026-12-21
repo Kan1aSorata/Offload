@@ -9,7 +9,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Wry};
 use tauri_plugin_positioner::{Position, WindowExt};
 
-use crate::{commands, AppState, POPOVER, SETTINGS};
+use crate::{commands, updater, AppState, POPOVER, SETTINGS};
 
 const TRAY_ID: &str = "main";
 
@@ -38,6 +38,7 @@ pub struct TrayItems {
     pub status: MenuItem<Wry>,
     pub settings: MenuItem<Wry>,
     pub open_dir: MenuItem<Wry>,
+    pub check_updates: MenuItem<Wry>,
     pub quit: MenuItem<Wry>,
 }
 
@@ -49,12 +50,25 @@ fn labels(locale: Locale) -> (&'static str, &'static str, &'static str) {
     }
 }
 
+fn update_item_label(locale: Locale, version: Option<&str>) -> String {
+    match (locale, version) {
+        (Locale::Zh, Some(v)) => format!("更新至 v{v}…"),
+        (Locale::Ja, Some(v)) => format!("v{v} にアップデート…"),
+        (Locale::En, Some(v)) => format!("Update to v{v}…"),
+        (Locale::Zh, None) => "检查更新…".into(),
+        (Locale::Ja, None) => "アップデートを確認…".into(),
+        (Locale::En, None) => "Check for Updates…".into(),
+    }
+}
+
 pub fn create(app: &AppHandle, locale: Locale) -> tauri::Result<()> {
     let (settings_lbl, open_dir_lbl, quit_lbl) = labels(locale);
+    let update_lbl = update_item_label(locale, None);
     let initial_status = status_text(&Snapshot::default(), locale);
     let status = MenuItem::with_id(app, "status", &initial_status, false, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", settings_lbl, true, Some("CmdOrCtrl+,"))?;
     let open_dir = MenuItem::with_id(app, "open_dir", open_dir_lbl, true, None::<&str>)?;
+    let check_updates = MenuItem::with_id(app, "check_updates", &update_lbl, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", quit_lbl, true, Some("CmdOrCtrl+Q"))?;
     let menu = Menu::with_items(
         app,
@@ -63,11 +77,12 @@ pub fn create(app: &AppHandle, locale: Locale) -> tauri::Result<()> {
             &PredefinedMenuItem::separator(app)?,
             &settings,
             &open_dir,
+            &check_updates,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
     )?;
-    app.manage(TrayItems { status, settings, open_dir, quit });
+    app.manage(TrayItems { status, settings, open_dir, check_updates, quit });
 
     #[cfg(target_os = "macos")]
     let icon = Image::from_bytes(include_bytes!("../icons/tray@2x.png"))?;
@@ -83,6 +98,21 @@ pub fn create(app: &AppHandle, locale: Locale) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "settings" => commands::show_window(app, SETTINGS),
             "open_dir" => commands::open_target_dir(app),
+            "check_updates" => {
+                commands::open_settings_page(app, Some("about"));
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let snap = handle.state::<updater::UpdateManager>().snapshot();
+                    if !matches!(
+                        snap.phase,
+                        updater::UpdatePhase::Available
+                            | updater::UpdatePhase::Downloading
+                            | updater::UpdatePhase::Installing
+                    ) {
+                        let _ = updater::check_for_updates(&handle, false).await;
+                    }
+                });
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -295,13 +325,27 @@ pub fn set_status(app: &AppHandle, text: &str) {
     }
 }
 
+pub fn update_update_item(app: &AppHandle, version: Option<&str>) {
+    let locale = app
+        .try_state::<AppState>()
+        .map(|s| s.service.config().locale())
+        .unwrap_or_else(Locale::detect);
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.check_updates.set_text(update_item_label(locale, version));
+    }
+}
+
 pub fn update_locale(app: &AppHandle, locale: Locale, snap: &Snapshot) {
     let status = status_text(snap, locale);
+    let available = app
+        .try_state::<updater::UpdateManager>()
+        .and_then(|u| u.available_version());
     if let Some(items) = app.try_state::<TrayItems>() {
         let (settings_lbl, open_dir_lbl, quit_lbl) = labels(locale);
         let _ = items.status.set_text(&status);
         let _ = items.settings.set_text(settings_lbl);
         let _ = items.open_dir.set_text(open_dir_lbl);
+        let _ = items.check_updates.set_text(update_item_label(locale, available.as_deref()));
         let _ = items.quit.set_text(quit_lbl);
     }
     #[cfg(target_os = "windows")]

@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::cloud::{self, CloudCommand as MultiCloudCommand, CloudManager, CloudProviderId};
 use crate::config::Config;
 use crate::copier::{copy_verified, CopyError, CopyOptions};
-use crate::gdrive::{self, CloudCommand};
+use crate::gdrive::CloudCommand;
 use crate::i18n::Locale;
 use crate::manifest::{FileRecord, Manifest};
 use crate::planner::{self, PlanInput};
@@ -210,8 +211,10 @@ pub struct Runner {
     failed: Vec<Job>,
     /// 本次运行中已完成的卡及完成时刻：睡眠唤醒、扩展坞重连导致的重复挂载不重复提示
     completed: HashMap<String, Instant>,
-    /// 可选：唤醒后台云上传线程（Google Drive）
+    /// 可选：唤醒后台云上传线程（单通道，测试兼容）
     cloud_wake: Option<Sender<CloudCommand>>,
+    /// 多云盘管理器（同时唤醒所有已启用的云端目标）
+    cloud_manager: Option<Arc<CloudManager>>,
 }
 
 /// 完成后这段时间内同一张卡再次挂载，视为系统重新挂载
@@ -244,12 +247,31 @@ impl Runner {
             failed: Vec::new(),
             completed: HashMap::new(),
             cloud_wake: None,
+            cloud_manager: None,
         }
     }
 
     pub fn with_cloud_wake(mut self, tx: Sender<CloudCommand>) -> Self {
         self.cloud_wake = Some(tx);
         self
+    }
+
+    pub fn with_cloud_manager(mut self, manager: Arc<CloudManager>) -> Self {
+        self.cloud_manager = Some(manager);
+        self
+    }
+
+    fn wake_cloud(&self, provider: Option<CloudProviderId>) {
+        if let Some(mgr) = &self.cloud_manager {
+            match provider {
+                Some(id) => mgr.wake(id),
+                None => mgr.wake_all(),
+            }
+        }
+        if let Some(tx) = &self.cloud_wake {
+            let _ = tx.send(CloudCommand::Wake);
+        }
+        let _ = MultiCloudCommand::Wake;
     }
 
     fn config(&self) -> Config {
@@ -333,9 +355,7 @@ impl Runner {
                     let jobs = std::mem::take(&mut self.waiting);
                     self.requeue_front(jobs);
                 }
-                if let Some(tx) = &self.cloud_wake {
-                    let _ = tx.send(CloudCommand::Wake);
-                }
+                self.wake_cloud(None);
             }
             Command::CardRemoved { bsd } => {
                 if bsd.is_empty() {
@@ -505,16 +525,23 @@ impl Runner {
                             hash: Some(hash),
                             dest_path: &task.dst,
                         });
-                        // 若已开启 Google Drive 联动且符合过滤范围，自动入队后台异步上传
-                        let gdrive_cfg = self.config().gdrive;
-                        if gdrive_cfg.enabled && gdrive::should_upload(&task.dst, gdrive_cfg.filter) {
-                            let remote = gdrive::relative_remote_path(&target, &task.dst);
-                            if matches!(
-                                self.manifest.enqueue_cloud_upload(gdrive::PROVIDER, &task.dst, &remote, task.size),
-                                Ok(true)
-                            ) {
-                                if let Some(tx) = &self.cloud_wake {
-                                    let _ = tx.send(CloudCommand::Wake);
+                        // 对所有已开启自动上传且满足过滤条件的云端目标入队异步上传
+                        let enabled_clouds = self.config().enabled_cloud_providers();
+                        if !enabled_clouds.is_empty() {
+                            let remote = cloud::relative_remote_path(&target, &task.dst);
+                            for (provider_id, filter) in enabled_clouds {
+                                if cloud::should_upload(&task.dst, filter)
+                                    && matches!(
+                                        self.manifest.enqueue_cloud_upload(
+                                            provider_id.as_str(),
+                                            &task.dst,
+                                            &remote,
+                                            task.size
+                                        ),
+                                        Ok(true)
+                                    )
+                                {
+                                    self.wake_cloud(Some(provider_id));
                                 }
                             }
                         }
@@ -811,7 +838,7 @@ mod tests {
         fs::write(card.path().join("DCIM/100CANON/IMG_0001.CR3"), vec![2u8; 800]).unwrap();
 
         assert!(matches!(r.run_job(&job(card.path())), Outcome::Finished));
-        let stats = r.manifest.cloud_upload_stats(gdrive::PROVIDER).unwrap();
+        let stats = r.manifest.cloud_upload_stats(crate::gdrive::PROVIDER).unwrap();
         assert_eq!(stats.pending, 1);
         assert_eq!(stats.pending_bytes, 500);
         assert!(matches!(crx.try_recv(), Ok(CloudCommand::Wake)));

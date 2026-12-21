@@ -99,6 +99,7 @@ Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds both p
 
 - **macOS**: Universal binary (`Offload.dmg`), Developer ID signed & notarized
 - **Windows**: x64 NSIS installer (`Offload-Setup.exe`), signed via **SignPath Foundation** (`signpath/github-action-submit-signing-request@v3`)
+- **In-app Auto-Updater**: Signed `Offload.app.tar.gz`, `Offload-Setup.exe`, and `latest.json` manifest for `tauri-plugin-updater`
 
 Every push and PR runs type checks and tests on both `macos-latest` and `windows-latest` via `.github/workflows/ci.yml`.
 
@@ -129,6 +130,15 @@ Every push and PR runs type checks and tests on both `macos-latest` and `windows
 2. After approval, install the [SignPath GitHub App](https://github.com/apps/signpath) on the repository and link `GitHub.com` as the Trusted Build System in SignPath.
 3. Configure the SignPath Artifact Configuration for the uploaded ZIP artifact containing `Offload-Setup.exe` (with `<pe-file path="Offload-Setup.exe">` and `ProductName = Offload` metadata restriction).
 4. During `release.yml`, when `SIGNPATH_API_TOKEN` and `SIGNPATH_ORGANIZATION_ID` are set, the workflow submits `Offload-Setup.exe` to SignPath, waits up to 30 minutes for manual approval in the SignPath UI, downloads the signed installer, and verifies it with `signtool verify /pa /v`. If neither is set, the workflow emits a warning and publishes an unsigned installer; if only one is set, the build fails fast.
+
+**One-time setup (In-app Auto-Updater)**: Add these repository secrets in GitHub **Settings › Secrets and variables › Actions** (the matching public key is already committed in `src-tauri/tauri.conf.json`):
+
+| Secret | Value |
+| --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | Contents of the Tauri updater minisign private key (generated with `pnpm tauri signer generate`) |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for the private key (optional if generated without a password) |
+
+When `TAURI_SIGNING_PRIVATE_KEY` is configured, `release.yml` signs `Offload.app.tar.gz` (after Apple notarization) and `Offload-Setup.exe` (after SignPath signing) with `--app-version`, then generates and uploads `latest.json` so existing installs notify users and update in-app.
 
 **Cutting a release**:
 

@@ -21,7 +21,8 @@
     | "cloud"
     | "cloud-check"
     | "cloud-alert"
-    | "refresh";
+    | "refresh"
+    | "download";
 
   let { name, size = 20, color = "currentColor", width = 1.5 }: { name: Name; size?: number; color?: string; width?: number } = $props();
 </script>
@@ -87,5 +88,7 @@
     <path d="M10 9.4v2.6M10 13.7v.1" />
   {:else if name === "refresh"}
     <path d="M15.8 10a5.8 5.8 0 1 1-1.5-3.9M15.8 4.2v2.9h-2.9" />
+  {:else if name === "download"}
+    <path d="M10 3.5v9.2M6.5 9.4L10 12.9l3.5-3.5M4 15.8h12" />
   {/if}
 </svg>

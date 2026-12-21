@@ -10,18 +10,23 @@
     shortPath,
     percent,
     type Snapshot,
+    type CloudProviderId,
     type CloudSnapshot,
+    type MultiCloudSnapshot,
     type Config,
     type TargetStatus,
     type JobRow,
     type Locale,
+    type UpdateSnapshot,
   } from "./lib/api";
   import { applyHtmlLang, detectBrowserLocale, messages, resolveLocale } from "./lib/i18n";
   import Icon from "./lib/Icon.svelte";
   import Ring from "./lib/Ring.svelte";
 
   let snap = $state<Snapshot | null>(null);
-  let cloud = $state<CloudSnapshot | null>(null);
+  let multiCloud = $state<MultiCloudSnapshot | null>(null);
+  let updateSnap = $state<UpdateSnapshot | null>(null);
+  let updateError = $state("");
   let cfg = $state<Config | null>(null);
   let systemLocale = $state<Locale>(detectBrowserLocale());
   let target = $state<TargetStatus | null>(null);
@@ -38,20 +43,22 @@
   });
 
   async function refresh() {
-    const [s, c, t, jobs, sys, cs] = await Promise.all([
+    const [s, c, t, jobs, sys, mcs, upd] = await Promise.all([
       api.getState(),
       api.getSettings(),
       api.targetStatus(),
       api.recentJobs(1),
       api.getSystemLocale(),
-      api.getCloudState(),
+      api.getMultiCloudState(),
+      api.getUpdateState(),
     ]);
     snap = s;
     prevState = s.state;
     cfg = c;
     target = t;
     lastJob = jobs[0] ?? null;
-    cloud = cs;
+    multiCloud = mcs;
+    updateSnap = upd;
     if (sys) systemLocale = sys;
   }
 
@@ -75,8 +82,12 @@
           if (s.state === "idle") api.recentJobs(1).then((j) => (lastJob = j[0] ?? null));
         }
       }),
-      on<CloudSnapshot>("cloud-progress", (cs) => {
-        cloud = cs;
+      on<MultiCloudSnapshot>("multi-cloud-progress", (mcs) => {
+        multiCloud = mcs;
+      }),
+      on<UpdateSnapshot>("update-state", (u) => {
+        updateSnap = u;
+        if (u.phase !== "error") updateError = "";
       }),
       on<Config>("settings-changed", (c) => {
         cfg = c;
@@ -156,34 +167,86 @@
     if (c && phase === "failed") await api.retry();
   }
 
-  let showCloudBar = $derived(
-    !!cloud &&
-      cloud.enabled &&
-      (cloud.state === "uploading" ||
-        cloud.state === "paused" ||
-        cloud.state === "waiting_local" ||
-        cloud.state === "auth_required" ||
-        cloud.state === "error" ||
-        (phase === "idle" && cloud.connected && cloud.done_count > 0)),
+  let backupBusy = $derived(
+    phase === "detected" || phase === "scanning" || phase === "copying" || phase === "verifying" || phase === "ejecting",
   );
-  let cloudPct = $derived(cloud ? percent(cloud.file_bytes_done, cloud.file_bytes_total) : 0);
-  let cloudSpeed = $derived(fmtSpeed(cloud?.speed_bps ?? 0));
-  let cloudSubtitle = $derived.by(() => {
-    if (!cloud) return "";
-    switch (cloud.state) {
+  let updatePct = $derived(
+    updateSnap?.total_bytes ? percent(updateSnap.downloaded_bytes, updateSnap.total_bytes) : null,
+  );
+  let showUpdateBar = $derived.by(() => {
+    if (!updateSnap) return false;
+    if (updateSnap.phase === "downloading" || updateSnap.phase === "installing") return true;
+    if (
+      updateSnap.phase === "available" &&
+      updateSnap.available_version &&
+      cfg?.skipped_update_version !== updateSnap.available_version &&
+      !backupBusy
+    ) {
+      return true;
+    }
+    return false;
+  });
+
+  async function startUpdate() {
+    updateError = "";
+    try {
+      await api.installUpdate();
+    } catch (e) {
+      updateError = String(e);
+    }
+  }
+
+  async function skipUpdate() {
+    const v = updateSnap?.available_version;
+    if (!v) return;
+    updateError = "";
+    cfg = await api.skipUpdateVersion(v);
+  }
+
+  const PROVIDER_NAMES: Record<CloudProviderId, Record<Locale, string>> = {
+    google_drive: { zh: "Google Drive", ja: "Google ドライブ", en: "Google Drive" },
+    webdav: { zh: "WebDAV", ja: "WebDAV", en: "WebDAV" },
+    s3: { zh: "S3 对象存储", ja: "S3 ストレージ", en: "S3 Storage" },
+    onedrive: { zh: "OneDrive", ja: "OneDrive", en: "OneDrive" },
+    baidu_pan: { zh: "百度网盘", ja: "Baidu Pan", en: "Baidu Pan" },
+    aliyun_drive: { zh: "阿里云盘", ja: "Aliyun Drive", en: "Aliyun Drive" },
+    dropbox: { zh: "Dropbox", ja: "Dropbox", en: "Dropbox" },
+  };
+
+  function cloudTitleFor(c: CloudSnapshot): string {
+    if (!c.provider) return m.popover.cloudTitle;
+    return PROVIDER_NAMES[c.provider]?.[locale] ?? c.provider;
+  }
+
+  function cloudSubtitleFor(c: CloudSnapshot): string {
+    switch (c.state) {
       case "uploading":
-        return m.popover.cloudUploading(cloud.pending_count);
+        return m.popover.cloudUploading(c.pending_count);
       case "paused":
-        return m.popover.cloudPaused(cloud.pending_count);
+        return m.popover.cloudPaused(c.pending_count);
       case "waiting_local":
-        return m.popover.cloudWaitingLocal(cloud.pending_count);
+        return m.popover.cloudWaitingLocal(c.pending_count);
       case "auth_required":
         return m.popover.cloudAuthRequired;
       case "error":
-        return m.popover.cloudError(cloud.failed_count || 1);
+        return m.popover.cloudError(c.failed_count || 1);
       default:
-        return m.popover.cloudSynced(cloud.done_count);
+        return m.popover.cloudSynced(c.done_count);
     }
+  }
+
+  let visibleClouds = $derived.by(() => {
+    if (!multiCloud) return [] as CloudSnapshot[];
+    return multiCloud.providers.filter(
+      (c) =>
+        c.enabled &&
+        (c.state === "uploading" ||
+          c.state === "paused" ||
+          c.state === "waiting_local" ||
+          c.state === "auth_required" ||
+          c.state === "error" ||
+          (phase === "idle" && c.connected && c.done_count > 0)),
+    );
   });
 </script>
 
@@ -503,7 +566,64 @@
     <div class="footer caption muted">{m.popover.footerOriginalsSafe}</div>
   {/if}
 
-  {#if showCloudBar && cloud}
+  {#if showUpdateBar && updateSnap}
+    <div class="update-card">
+      <div class="cloud-head">
+        <div class="cloud-icon tone-ac">
+          <Icon name="download" size={16} />
+        </div>
+        <div class="grow">
+          <div class="small h ellipsis">
+            {#if updateSnap.phase === "downloading"}
+              {m.popover.updateDownloading(updatePct)}
+            {:else if updateSnap.phase === "installing"}
+              {m.popover.updateInstalling}
+            {:else}
+              {m.popover.updateAvailableTitle(updateSnap.available_version ?? "")}
+            {/if}
+          </div>
+          <div class="caption muted ellipsis">
+            {#if updateError}
+              <span style="color: var(--dg)">{updateError}</span>
+            {:else if updateSnap.phase === "downloading"}
+              {updateSnap.total_bytes
+                ? `${fmtBytes(updateSnap.downloaded_bytes)} / ${fmtBytes(updateSnap.total_bytes)}`
+                : fmtBytes(updateSnap.downloaded_bytes)}
+            {:else if updateSnap.phase === "installing"}
+              Offload v{updateSnap.available_version ?? ""}
+            {:else if backupBusy}
+              {m.popover.updateBackupBusy}
+            {:else}
+              {m.popover.updateAvailableSub}
+            {/if}
+          </div>
+        </div>
+        {#if updateSnap.phase === "available"}
+          <button class="cloud-btn" aria-label={m.popover.updateSkipAria} onclick={skipUpdate}>
+            <Icon name="close" size={14} />
+          </button>
+        {/if}
+      </div>
+      {#if updateSnap.phase === "available"}
+        <div class="update-actions">
+          <button class="btn sm primary grow" disabled={backupBusy} onclick={startUpdate}>{m.popover.updateInstallNow}</button>
+          <button class="btn sm text" onclick={() => api.openSettings("about")}>{m.popover.updateDetails}</button>
+        </div>
+      {:else if updateSnap.phase === "downloading"}
+        <div class="file-bar" class:indeterminate={visible && updatePct == null}>
+          <div style:width="{updatePct ?? 30}%"></div>
+        </div>
+      {:else if updateSnap.phase === "installing"}
+        <div class="file-bar" class:indeterminate={visible}>
+          <div style:width="35%"></div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#each visibleClouds as cloud (cloud.provider ?? "google_drive")}
+    {@const cPct = percent(cloud.file_bytes_done, cloud.file_bytes_total)}
+    {@const cSpeed = fmtSpeed(cloud.speed_bps)}
     <div class="cloud-card">
       <div class="cloud-head">
         <div
@@ -519,19 +639,19 @@
           />
         </div>
         <div class="grow">
-          <div class="small h">{m.popover.cloudTitle}</div>
-          <div class="caption muted ellipsis">{cloudSubtitle}</div>
+          <div class="small h">{cloudTitleFor(cloud)}</div>
+          <div class="caption muted ellipsis">{cloudSubtitleFor(cloud)}</div>
         </div>
         {#if cloud.state === "uploading"}
-          <button class="cloud-btn" aria-label={m.settings.cloud.pause} onclick={() => api.cloudPause()}>
+          <button class="cloud-btn" aria-label={m.settings.cloud.pause} onclick={() => api.cloudPause(cloud.provider)}>
             <Icon name="pause" size={14} />
           </button>
         {:else if cloud.state === "paused"}
-          <button class="cloud-btn" aria-label={m.settings.cloud.resume} onclick={() => api.cloudResume()}>
+          <button class="cloud-btn" aria-label={m.settings.cloud.resume} onclick={() => api.cloudResume(cloud.provider)}>
             <Icon name="play" size={14} />
           </button>
         {:else if cloud.state === "error"}
-          <button class="cloud-btn" aria-label={m.common.retry} onclick={() => api.cloudRetry()}>
+          <button class="cloud-btn" aria-label={m.common.retry} onclick={() => api.cloudRetry(cloud.provider)}>
             <Icon name="refresh" size={14} />
           </button>
         {:else if cloud.state === "auth_required"}
@@ -540,15 +660,17 @@
       </div>
       {#if cloud.state === "uploading" && cloud.current_file}
         <div class="cloud-meta">
-          <span class="mono caption muted ellipsis">{cloud.current_file}</span>
+          <span class="mono caption muted ellipsis">
+            {cloud.current_file}{#if (cloud.active_uploads ?? 0) > 1} (+{(cloud.active_uploads ?? 0) - 1}){/if}
+          </span>
           <span class="caption muted num">
-            {cloudPct}%{#if cloud.speed_bps > 0} · {cloudSpeed.value} {cloudSpeed.unit}{/if}
+            {cPct}%{#if cloud.speed_bps > 0} · {cSpeed.value} {cSpeed.unit}{/if}
           </span>
         </div>
-        <div class="file-bar"><div style:width="{cloudPct}%"></div></div>
+        <div class="file-bar"><div style:width="{cPct}%"></div></div>
       {/if}
     </div>
-  {/if}
+  {/each}
 </div>
 
 <style>
@@ -737,5 +859,19 @@
     justify-content: space-between;
     align-items: center;
     gap: 8px;
+  }
+  .update-card {
+    background: var(--s2);
+    border: 1px solid var(--acsoft);
+    border-radius: var(--r-lg);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 </style>
